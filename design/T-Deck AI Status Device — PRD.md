@@ -1,0 +1,358 @@
+# T-Deck AI Status Device — PRD
+
+Nov 25, 2026 · @Eddie
+
+## Overview
+
+AgentDeck (working name) turns a LilyGO T-Deck Plus into a desk-side status console for Claude Code. It shows what every agent session is doing, alerts when one needs you, and lets you approve or deny tool requests from its keyboard.
+
+**Problem.** Long-running agent sessions stall silently on permission prompts or finish while you are in another window. You only find out by checking the terminal.
+
+**Vision.** A glance at the desk tells you which sessions are working, which are blocked, and which are done. A keypress unblocks them.
+
+### Goals (v1)
+
+- Show live state for up to 8 concurrent Claude Code sessions on the same LAN.
+- Alert within 1 second when a session needs input (screen flash + tone).
+- Approve or deny Claude Code permission requests from the device, with a safe fallback to the terminal prompt.
+- Zero-install device setup: Wi-Fi and pairing done on the device with its keyboard.
+- Keep the HTTP API compatible with the existing Pi Zero status display, so both can run from the same hooks.
+
+### Non-goals (v1)
+
+- Typing prompts or chatting with Claude from the device.
+- Running any model on the device.
+- Access from outside the LAN (no cloud relay).
+- LoRa/Meshtastic transport (planned for v2; see Roadmap).
+- Support for agents other than Claude Code (the API stays generic so they can be added later).
+
+## Users and use cases
+
+The primary user is a single developer running several Claude Code sessions on one or more machines on a home LAN. The device sits on the desk within arm's reach.
+
+| ID | User story | Priority |
+| --- | --- | --- |
+| US-1 | As a developer, I see every active session, its project and its state at a glance. | P0 |
+| US-2 | When a session needs my input, the device beeps and flashes so I notice from across the room. | P0 |
+| US-3 | When Claude asks permission to run a tool, I can read what it wants and press Y or N on the device. | P0 |
+| US-4 | If I ignore an approval, Claude falls back to the normal terminal prompt and never hangs or auto-approves. | P0 |
+| US-5 | I set up Wi-Fi and pair the device using only its keyboard and screen. | P0 |
+| US-6 | I scroll between sessions with the trackball and open one for detail (last tool, last message, elapsed time). | P1 |
+| US-7 | I set volume and quiet hours so it doesn't beep at night. | P1 |
+| US-8 | When a session finishes, I see it marked done with how long it ran. | P1 |
+| US-9 | I update the firmware over Wi-Fi without plugging in USB. | P2 |
+| US-10 | Other tools (scripts, CI jobs) post status to the device with curl. | P2 |
+
+## Hardware platform
+
+Target: LilyGO T-Deck Plus, 915 MHz variant, with a 128 GB microSD card. Specs below are from the [LILYGO product page](https://lilygo.cc/products/t-deck-plus-meshtastic).
+
+| Component | Part / spec | Used in v1 |
+| --- | --- | --- |
+| MCU | ESP32-S3FN16R8, dual-core LX7, 16 MB flash, 8 MB PSRAM | Yes |
+| Display | 2.8" ST7789 SPI IPS LCD, 320 × 240 | Yes |
+| Keyboard | QWERTY, read over I2C from a co-processor | Yes (Y/N, setup, navigation) |
+| Trackball | 4 directions + press | Yes (scroll, select) |
+| Speaker | Onboard | Yes (alert tones) |
+| Microphone | Onboard | No |
+| Storage | microSD | Yes (config, logs, assets) |
+| Wireless | 2.4 GHz Wi-Fi, Bluetooth 5 LE | Wi-Fi only |
+| LoRa | SX1262, 915 MHz | No (v2) |
+| GPS | Onboard module | No (keep powered off) |
+| Battery | 2000 mAh Li-ion | Yes (level shown) |
+
+### Constraints for the build
+
+- **Pins and peripheral init come from LilyGO's official repo** ([Xinyuan-LilyGO/T-Deck](https://github.com/Xinyuan-LilyGO/T-Deck)), not from memory. Copy its pin header and board power-on sequence into `board/pins.h` and cite the source commit.
+- **Shared SPI bus.** The display, SD card and LoRa radio share one SPI bus. At boot, drive every chip-select high before initialising any device, or the bus locks up.
+- **SD card format.** FAT32. The firmware must show a clear on-screen error if the card is missing or exFAT, then continue with defaults from NVS.
+- **GPS and LoRa radio.** Hold both in their lowest-power state in v1 to save battery.
+- **Memory.** Put LVGL draw buffers and the session store in PSRAM. Keep internal SRAM for Wi-Fi and the network stack.
+
+## System architecture
+
+&#91;embedded content: system architecture · host, LAN, device\]
+
+Every hook event goes over HTTP to the device's API. Approval decisions travel back on the same long-poll, and the only way to produce one is the device keyboard.
+
+### Firmware components
+
+| Component | Responsibility |
+| --- | --- |
+| `board/` | Pins, power-on sequence, SPI bus init and mutex, battery reading (from LilyGO's reference code) |
+| `net/` | Wi-Fi manager, reconnect, mDNS, NTP |
+| `api/` | Async HTTP server, routes, auth, request validation |
+| `core/` | State store: sessions, state machine, approval queue. Pure C++, no Arduino calls, unit-tested on the host |
+| `ui/` | LVGL screens, theme, status bar, toasts |
+| `input/` | Keyboard and trackball drivers, mapped to UI events |
+| `audio/` | I2S tone and WAV playback |
+| `storage/` | SD mount, config load/save, NVS mirror, rolling logs |
+
+### Threading rules
+
+- The UI task (core 1) is the only code that touches LVGL.
+- Network and API handlers run on core 0 and talk to the state store through a mutex-protected API.
+- The state store posts change notifications to the UI task over a FreeRTOS queue.
+- No handler blocks: long-polls are answered asynchronously when the approval is decided or times out.
+
+### Tech stack
+
+| Layer | Choice |
+| --- | --- |
+| Build | PlatformIO, Arduino-ESP32 core 3.x |
+| Display driver | LovyanGFX, configured from LilyGO's ST7789 settings |
+| UI | LVGL 9 |
+| Web server | ESPAsyncWebServer + AsyncTCP (a maintained fork) |
+| JSON | ArduinoJson 7 |
+| Audio | ESP-IDF I2S driver, 16 kHz mono WAV |
+| Storage | SD (FAT32) + Preferences (NVS) |
+| Tests | PlatformIO `native` env with Unity; pytest for the host program |
+| Host program | Python 3.9+, standard library only |
+
+### Repo layout
+
+```
+agentdeck/
+  firmware/
+    platformio.ini        # envs: tdeck, native
+    src/  board/ net/ api/ core/ ui/ input/ audio/ storage/  main.cpp
+    test/                 # native unit tests for core/ and api/ parsing
+    data/                 # default config, tone WAVs (copied to SD)
+  host/
+    agentdeck_hook.py
+    install.py  uninstall.py
+    tests/                # pytest
+  tools/
+    simulate.py  smoke.sh  soak.py
+  docs/
+    PRD.md  api.md  test-checklist.md
+  CLAUDE.md               # build, flash and test commands; rules from this PRD
+```
+
+## Functional requirements
+
+Requirement IDs (FR-x.y) are referenced by the milestones and tests below. "Must" items are v1 scope.
+
+### FR-1 Networking
+
+- FR-1.1 Must join a saved Wi-Fi network at boot. Up to 3 networks can be saved; try them in order of last success.
+- FR-1.2 Must reconnect automatically after a drop, with backoff of 1, 2, 4, then 8 s (capped), and without rebooting.
+- FR-1.3 Must advertise `agentdeck.local` over mDNS with an `_agentdeck._tcp` service on port 8080.
+- FR-1.4 Must sync the clock over NTP and use the time zone from config.
+- FR-1.5 Must show Wi-Fi state and signal strength in the status bar.
+
+### FR-2 HTTP API (port 8080, JSON, API version v1)
+
+Every mutating request needs `Authorization: Bearer <token>`. GETs on `/api/v1/health` need no token.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/v1/events` | Hook event from the host. Body: `{"session_id","project","event","tool"?,"message"?,"host"?}`. Updates the session store. |
+| GET | `/api/v1/sessions` | All sessions with state, project, last tool, last message, started\_at, state\_since. |
+| DELETE | `/api/v1/sessions/{id}` | Remove a session. |
+| POST | `/api/v1/approvals` | Create an approval request. Body: `{"session_id","project","tool","summary","detail","timeout_s"}`. Returns `{"id"}` (201). |
+| GET | `/api/v1/approvals/{id}?wait=25` | Long-poll for the decision. Returns \`{"decision":"pending |
+| DELETE | `/api/v1/approvals/{id}` | Cancel (answered in the terminal instead). Clears the modal. |
+| GET | `/api/v1/health` | Firmware version, uptime, free heap, free PSRAM, RSSI, battery %. |
+| POST | `/status` | Legacy Pi Zero format `{"state","text","source"}`, mapped to a session named by `source`. No token required, so old hooks keep working; can be disabled in config. |
+
+- FR-2.1 Must reject a missing or wrong token with 401 and an empty body.
+- FR-2.2 Must reject bodies over 8 KB with 413 and malformed JSON with 400.
+- FR-2.3 Must handle at least 4 concurrent connections, including 2 open long-polls, without blocking the UI.
+
+### FR-3 Session model
+
+A session is keyed by `session_id` (from Claude Code) and holds: project (directory name), host, state, last tool, last message (max 200 chars), started\_at, state\_since.
+
+How hook events change the state:
+
+| Event | New state | Notes |
+| --- | --- | --- |
+| SessionStart | idle | Creates the session. |
+| UserPromptSubmit | working | Resets the elapsed timer. |
+| PreToolUse / PostToolUse | working | Sets last tool. |
+| Notification | waiting | Sets last message; triggers the alert. |
+| Approval created | approval | Opens the approval modal. |
+| Approval decided / cancelled | working |  |
+| Stop | done | Shows run time. |
+| SessionEnd | removed | Removed after 10 s fade. |
+| Error (any event with `error`) | error |  |
+
+- FR-3.1 Must hold up to 8 sessions. When full, evict the oldest done or idle session; if none, refuse with 507.
+- FR-3.2 Must mark a session stale (greyed out) after 30 min with no events, and drop it after 24 h.
+- FR-3.3 Must keep the session store in RAM only; a reboot starts empty.
+
+### FR-4 User interface
+
+Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working = blue, waiting = amber, approval = red, done = green, error = red, idle/stale = grey. Each state also has an icon, so colour is never the only cue.
+
+- FR-4.1 **Status bar** (always visible, 20 px): time, Wi-Fi signal, battery %, count of sessions needing attention.
+- FR-4.2 **Home** (default): list of session cards sorted by urgency (approval, waiting, error, working, done, idle). Each card: state icon + colour, project name, state word, elapsed time, last tool or message on a second line. Spinner animation on working cards.
+- FR-4.3 **Session detail**: opened by selecting a card. Shows host, session id (short), full last message, last 5 tools with timestamps, run time.
+- FR-4.4 **Approval modal**: covers the screen whenever an approval is pending, over any other screen. Shows project, tool name, a summary line (e.g. the shell command or file path), scrollable detail, a countdown, and "Y allow · N deny". Multiple pending approvals queue oldest first, with a "1 of 3" counter.
+- FR-4.5 **Idle screen**: when there are no sessions, show clock, date, IP address and `agentdeck.local`.
+- FR-4.6 **Settings**: volume (off, low, medium, high), quiet hours, brightness, screen timeout, show pairing token, saved networks, legacy endpoint on/off, firmware version, reboot.
+- FR-4.7 **Setup wizard**: runs at first boot or when no network connects. Steps: scan and choose Wi-Fi, type password, connect, then show the pairing token and URL.
+- FR-4.8 **Toasts**: short banners for "Session done", "Wi-Fi lost", "SD card error", auto-dismiss after 3 s.
+
+### FR-5 Alerts
+
+- FR-5.1 Must play a distinct tone for each of: waiting (two short beeps), approval (three rising beeps, repeated every 15 s until answered), done (one soft chime), error (one low tone).
+- FR-5.2 Must flash the screen border in the state colour for waiting and approval.
+- FR-5.3 Must wake the screen at full brightness on any alert.
+- FR-5.4 Must stay silent during quiet hours, but still show and flash.
+- FR-5.5 Should store tones as short WAV files on the SD card so they can be swapped, with built-in fallbacks.
+
+### FR-6 Approvals
+
+- FR-6.1 Y approves and N denies the front approval. The device must ignore Y/N if the modal has been visible for under 500 ms, to stop an accidental keypress.
+- FR-6.2 Must expire an approval after its `timeout_s` (default 60 s) and report `expired`.
+- FR-6.3 Must never approve anything without a keypress. There is no "always allow" on the device in v1.
+- FR-6.4 Must log each decision (time, project, tool, summary, decision) to the SD card.
+
+### FR-7 Input
+
+- FR-7.1 Trackball up/down moves the selection; press opens or closes; left goes back.
+- FR-7.2 Keyboard shortcuts on Home: `S` settings, `D` dismiss the selected done session, `C` clear all done sessions, `M` mute alerts for 1 hour.
+- FR-7.3 Any key or trackball move wakes the screen; that first input only wakes it and does nothing else.
+
+### FR-8 Configuration and storage
+
+- FR-8.1 Config lives in `/agentdeck/config.json` on the SD card and is mirrored to NVS, so the device still boots without a card.
+- FR-8.2 Fields: `wifi[]` (ssid, psk), `token`, `hostname`, `timezone`, `volume`, `quiet_hours` (start, end), `brightness`, `screen_timeout_s`, `legacy_status_enabled`.
+- FR-8.3 Must generate a random 24-character token at first boot and show it in the setup wizard and Settings.
+- FR-8.4 Must write logs to `/agentdeck/logs/`, rolling at 1 MB per file and keeping 10 files.
+
+### FR-9 Firmware update (P2)
+
+- FR-9.1 Should accept a firmware upload over HTTP at `POST /api/v1/ota` (token required), with dual-partition rollback if the new image fails to boot.
+
+## Host integration (Claude Code)
+
+One small host-side program, `agentdeck-hook`, connects Claude Code to the device. Claude Code runs it for each hook event; it reads the event JSON from stdin and calls the device API.
+
+**Before implementing, check the current hook event names, input fields and decision output format against the official Claude Code hooks documentation.** The schema has changed between releases. The design below assumes the documented `PermissionRequest` hook, with `PreToolUse` as the fallback.
+
+### HI-1 The hook program
+
+- Python 3.9+, standard library only, so it runs on macOS, Linux and Windows with no install step.
+- Reads the device URL and token from `~/.agentdeck/config.json`, overridable by `AGENTDECK_URL` and `AGENTDECK_TOKEN`.
+- Supports several targets (for example the T-Deck and the Pi Zero display) and sends events to all of them.
+- Derives `project` from the basename of `cwd` in the hook input, and `host` from the machine hostname.
+- Also works as a CLI for scripts: `agentdeck-hook status --source backup --state working --text "Nightly backup"`.
+
+### HI-2 Status events (fire-and-forget)
+
+- Hooked events: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Notification, Stop, SessionEnd.
+- Connect timeout 300 ms, total timeout 1 s. Any failure exits 0 with no output, so an offline device never slows down or breaks Claude Code.
+- Must add under 50 ms to a hook when the device is reachable, and under 350 ms when it isn't.
+
+### HI-3 Approval bridge (blocking)
+
+1. On a permission request, build a summary from the tool input: Bash shows the command; Edit and Write show the file path; WebFetch shows the URL; any other tool shows its name and first argument.
+2. Truncate the detail to 1 KB and mask anything that looks like a secret (tokens, `KEY=value` pairs, bearer headers).
+3. `POST /api/v1/approvals`, then long-poll `GET /api/v1/approvals/{id}?wait=25` until it is decided or the timeout passes (default 60 s).
+4. **allow / deny** → print the hook's decision JSON so Claude Code applies it. For deny, include the reason "Denied from AgentDeck".
+5. **expired, unreachable, or any error** → exit 0 with no decision. Claude Code then shows its normal terminal prompt. **The bridge must never approve by default.**
+6. If the hook process is killed (for example the user answers in the terminal), send `DELETE /api/v1/approvals/{id}` from a signal handler on a best-effort basis.
+
+### HI-4 Install
+
+- `install.py` copies the hook to `~/.agentdeck/`, asks for the device URL and token, runs a health check, and merges the hook entries into `~/.claude/settings.json` without overwriting existing hooks (it makes a backup first).
+- `uninstall.py` removes only the entries it added.
+- The repo ships a sample `settings.json` snippet for manual setup.
+
+## Non-functional requirements
+
+| ID | Area | Requirement | How to verify |
+| --- | --- | --- | --- |
+| NFR-1 | Latency | Hook event to pixels on screen: under 300 ms on the LAN (p95). | Timestamped curl loop, 100 events |
+| NFR-2 | Latency | Keypress to decision returned to the hook: under 1 s. | Approval test script |
+| NFR-3 | UI | 30 fps or better while animating; no visible stutter during network traffic. | LVGL perf monitor |
+| NFR-4 | Boot | Power-on to home screen with Wi-Fi connected: under 8 s. | Stopwatch, 5 runs |
+| NFR-5 | Stability | 7 days of continuous running without a reboot or heap leak (free heap stays within 10% of its 1-hour value). | Soak test, `/health` sampled every 5 min |
+| NFR-6 | Recovery | A hardware watchdog reboots a hung device within 10 s; it boots back to a usable state. | Forced hang test |
+| NFR-7 | Security | Mutating endpoints need the bearer token; it is compared in constant time; failed attempts are rate-limited to 5 per minute per IP. | API tests |
+| NFR-8 | Security | The device never stores or shows full tool input beyond the 1 KB truncated, masked detail. | Code review + test |
+| NFR-9 | Privacy | No outbound traffic except NTP and mDNS. No telemetry. | Packet capture |
+| NFR-10 | Power | On battery with screen timeout 60 s: at least 8 h of normal use. Screen dims to 30% after 30 s idle. | Battery run-down test |
+| NFR-11 | Code quality | Firmware builds with no warnings at `-Wall`; core logic (session store, API parsing, config) is free of Arduino and hardware calls so it runs in native unit tests. | CI build |
+
+On security: v1 uses plain HTTP on a trusted home LAN. The token stops casual or accidental requests, not a determined attacker on the same network. That is acceptable because the API has no way to submit a decision: approvals are only decided by a physical keypress (FR-6.3). The worst case is fake status cards or a spoofed approval prompt.
+
+## Milestones and build plan
+
+Build in seven milestones, in order. Each one ends with firmware flashed to the real device and every acceptance check passing before the next starts. Commit at the end of each milestone with a tag (`m0`, `m1`, …).
+
+**Instructions for Claude Code:** start each milestone by restating its scope and listing the files you will touch. Flash and read serial output after every meaningful change. When a check needs a human (a sound, a keypress, how something looks), stop and ask me to confirm.
+
+1. **M0 Board bring-up**
+   - Display shows a test pattern and "AgentDeck M0"; backlight brightness changes.
+   - Every keyboard key and every trackball direction prints to serial.
+   - Speaker plays a test tone.
+   - SD card mounts and reads/writes a test file; a missing card shows an on-screen error.
+   - Battery % prints to serial. GPS and LoRa radio are put in low-power mode.
+2. **M1 Network and API skeleton** (FR-1, FR-2, FR-8.1–8.3)
+   - Joins Wi-Fi from `config.json`; reconnects after the router is restarted.
+   - `curl agentdeck.local:8080/api/v1/health` returns JSON.
+   - `POST /api/v1/events` with a valid token returns 200; a bad token returns 401; an 8.1 KB body returns 413.
+   - Legacy `POST /status` with the Pi Zero payload is accepted.
+   - Native unit tests for JSON parsing and token check pass.
+3. **M2 Session store and UI** (FR-3, FR-4.1–4.3, FR-4.5, FR-7)
+   - `tools/simulate.py` drives 8 fake sessions through every state; cards appear, sort by urgency, and update in under 300 ms.
+   - A ninth session evicts the oldest done session.
+   - Trackball navigation and session detail work.
+   - Unit tests cover every state transition in the FR-3 table.
+4. **M3 Alerts and power** (FR-5, NFR-10)
+   - Each alert tone plays and the border flashes for waiting and approval.
+   - Quiet hours silence tones but keep the flash.
+   - Screen dims and turns off on schedule and wakes on alerts and input.
+5. **M4 Host hook and approvals** (FR-6, HI-1 to HI-3)
+   - With the hooks installed, a real Claude Code session shows up and moves through working, waiting and done.
+   - A Bash permission request shows the command on the device; Y lets it run and N blocks it, both within 1 s.
+   - Ignoring it for 60 s falls back to the terminal prompt.
+   - Unplugging the device mid-session adds no noticeable delay to Claude Code.
+   - Python tests for the hook program pass, including the fail-safe paths.
+6. **M5 Setup and settings** (FR-4.6, FR-4.7, FR-8.4, HI-4)
+   - A wiped device boots into the wizard; Wi-Fi and pairing finish using only its keyboard.
+   - `install.py` sets up the hooks on a clean machine and keeps existing hooks.
+   - Settings changes survive a reboot.
+7. **M6 Hardening and release** (NFR-5 to NFR-9, FR-9)
+   - 7-day soak test passes. Forced hang recovers via the watchdog.
+   - OTA update works and rolls back a bad image.
+   - README covers flashing, setup, the API and troubleshooting. Tag `v1.0.0`.
+
+## Testing, risks and roadmap
+
+### Testing strategy
+
+- **Native unit tests** (PlatformIO `native` env, Unity framework): session state machine, eviction, API request parsing, token check, config load and validation. Run on every build.
+- **Hook program tests** (pytest): summary building per tool, secret masking, timeouts, unreachable device, allow/deny/expired output, settings.json merge.
+- **Device integration**: `tools/simulate.py` sends scripted event sequences; `tools/smoke.sh` curls every endpoint and checks status codes.
+- **Manual checklist** in `docs/test-checklist.md`, one row per acceptance check from the milestones, ticked before each tag.
+- **Soak test**: `tools/soak.py` sends random events for 7 days and logs `/health`.
+
+### Risks
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| Claude Code hook schema changes | Approvals or status stop working | Pin to documented fields; hook program logs unknown events and fails safe; one integration test per hook event |
+| SPI bus conflicts (display, SD, LoRa) | Garbled screen or SD errors | All chip-selects high at boot; one bus mutex; SD access only from one task |
+| Not enough internal RAM with Wi-Fi + LVGL + web server | Crashes under load | LVGL buffers and session store in PSRAM; watch free heap in `/health`; load test in M2 |
+| Long-polls blocking the web server | UI freezes, missed events | Async web server; approvals answered from a queue, never by blocking the request task |
+| Keyboard co-processor firmware differs between units | Keys missing or wrong | Use LilyGO's reference keyboard code; key mapping kept in one table |
+| Battery life short | Device lives on USB | Acceptable for a desk device; dimming and screen-off in M3 |
+
+### Open questions
+
+- Final product name (AgentDeck is a placeholder).
+- Should a session's approval also be answerable from the Pi Zero display, or is the T-Deck the only approver?
+- Is 60 s the right default approval timeout?
+- Which tools, if any, should skip the device and always use the terminal prompt?
+
+### Roadmap after v1
+
+- **v1.1** Mirror mode for the Pi Zero OLED display using the same hook program; per-project mute.
+- **v2 LoRa bridge** A LilyGO T3 LoRa32 V1.6.1 running Meshtastic, connected to the host, relays short status messages to the T-Deck over LoRa when it is away from Wi-Fi.
+- **v2** Support for other agents and CI jobs through the generic events API.
+- **v3** Optional voice notes with the onboard mic, and "always allow this tool for this session" with an on-device confirmation.
