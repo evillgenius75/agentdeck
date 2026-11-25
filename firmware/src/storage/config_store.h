@@ -1,0 +1,18 @@
+// Load/save the device config: /agentdeck/config.json on SD, mirrored to NVS
+// so the device boots without a card (FR-8.1).
+#pragma once
+#include "../core/config.h"
+
+namespace config_store {
+
+enum class Source { Sd, Nvs, Defaults };
+
+// Load into cfg. Generates and saves a token if none exists (FR-8.3).
+Source load(core::Config& cfg);
+
+// Save to SD (if mounted) and NVS. Returns true if at least NVS succeeded.
+bool save(const core::Config& cfg);
+
+const char* sourceName(Source s);
+
+}  // namespace config_store

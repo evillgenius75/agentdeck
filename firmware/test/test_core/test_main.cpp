@@ -1,0 +1,391 @@
+// Native unit tests for src/core (pio test -e native).
+#include <string.h>
+#include <unity.h>
+
+#include "core/api.h"
+#include "core/config.h"
+#include "core/session_store.h"
+
+using namespace core;
+
+void setUp() {}
+void tearDown() {}
+
+static Event ev(const char* id, EventType t, const char* tool = nullptr, const char* msg = nullptr) {
+  Event e{};
+  e.sessionId = id;
+  e.project = "proj";
+  e.type = t;
+  e.tool = tool;
+  e.message = msg;
+  return e;
+}
+
+// ---------- FR-3 state transitions ----------
+
+static void test_session_start_creates_idle() {
+  SessionStore s;
+  TEST_ASSERT_EQUAL(ApplyResult::Ok, s.apply(ev("a", EventType::SessionStart), 1000));
+  const Session* x = s.find("a");
+  TEST_ASSERT_NOT_NULL(x);
+  TEST_ASSERT_EQUAL(State::Idle, x->state);
+  TEST_ASSERT_EQUAL_STRING("proj", x->project);
+}
+
+static void test_prompt_submit_working_resets_timer() {
+  SessionStore s;
+  s.apply(ev("a", EventType::SessionStart), 1000);
+  s.apply(ev("a", EventType::UserPromptSubmit), 2000);
+  TEST_ASSERT_EQUAL(State::Working, s.find("a")->state);
+  s.apply(ev("a", EventType::Stop), 3000);
+  s.apply(ev("a", EventType::UserPromptSubmit), 5000);
+  TEST_ASSERT_EQUAL_UINT32(5000, s.find("a")->stateSinceMs);
+  TEST_ASSERT_EQUAL_UINT32(5000, s.find("a")->runStartMs);
+}
+
+static void test_tool_use_sets_last_tool_and_history() {
+  SessionStore s;
+  s.apply(ev("a", EventType::PreToolUse, "Bash"), 1000);
+  s.apply(ev("a", EventType::PostToolUse, "Edit"), 2000);
+  const Session* x = s.find("a");
+  TEST_ASSERT_EQUAL(State::Working, x->state);
+  TEST_ASSERT_EQUAL_STRING("Edit", x->lastTool);
+  TEST_ASSERT_EQUAL(2, x->toolsCount);
+  for (int i = 0; i < 6; i++) s.apply(ev("a", EventType::PreToolUse, "Read"), 3000 + i);
+  TEST_ASSERT_EQUAL(kToolHistory, s.find("a")->toolsCount);
+}
+
+static void test_notification_waiting_sets_message() {
+  SessionStore s;
+  s.apply(ev("a", EventType::Notification, nullptr, "Claude needs your input"), 1000);
+  TEST_ASSERT_EQUAL(State::Waiting, s.find("a")->state);
+  TEST_ASSERT_EQUAL_STRING("Claude needs your input", s.find("a")->lastMessage);
+}
+
+static void test_approval_created_and_resolved() {
+  SessionStore s;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  s.apply(ev("a", EventType::ApprovalCreated, "Bash"), 2000);
+  TEST_ASSERT_EQUAL(State::Approval, s.find("a")->state);
+  // Tool and notification events don't hide a pending approval.
+  s.apply(ev("a", EventType::Notification, nullptr, "x"), 2500);
+  s.apply(ev("a", EventType::PreToolUse, "Read"), 2600);
+  TEST_ASSERT_EQUAL(State::Approval, s.find("a")->state);
+  s.apply(ev("a", EventType::ApprovalResolved), 3000);
+  TEST_ASSERT_EQUAL(State::Working, s.find("a")->state);
+}
+
+static void test_stop_done() {
+  SessionStore s;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  s.apply(ev("a", EventType::Stop), 61000);
+  const Session* x = s.find("a");
+  TEST_ASSERT_EQUAL(State::Done, x->state);
+  TEST_ASSERT_EQUAL_UINT32(60000, x->stateSinceMs - x->runStartMs);
+}
+
+static void test_session_end_removes_after_fade() {
+  SessionStore s;
+  s.apply(ev("a", EventType::SessionStart), 1000);
+  s.apply(ev("a", EventType::SessionEnd), 2000);
+  TEST_ASSERT_NOT_NULL(s.find("a"));
+  s.tick(2000 + kRemoveFadeMs - 1);
+  TEST_ASSERT_NOT_NULL(s.find("a"));
+  s.tick(2000 + kRemoveFadeMs);
+  TEST_ASSERT_NULL(s.find("a"));
+}
+
+static void test_session_end_for_unknown_is_noop() {
+  SessionStore s;
+  TEST_ASSERT_EQUAL(ApplyResult::Removed, s.apply(ev("zz", EventType::SessionEnd), 1000));
+  TEST_ASSERT_EQUAL(0, s.count());
+}
+
+static void test_error_flag_sets_error() {
+  SessionStore s;
+  Event e = ev("a", EventType::PostToolUse, "Bash");
+  e.error = true;
+  s.apply(e, 1000);
+  TEST_ASSERT_EQUAL(State::Error, s.find("a")->state);
+}
+
+static void test_legacy_explicit_state() {
+  SessionStore s;
+  Event e{};
+  e.sessionId = "legacy:pi";
+  e.project = "pi";
+  e.hasExplicitState = true;
+  e.explicitState = State::Waiting;
+  e.message = "hi";
+  TEST_ASSERT_EQUAL(ApplyResult::Ok, s.apply(e, 1000));
+  TEST_ASSERT_EQUAL(State::Waiting, s.find("legacy:pi")->state);
+}
+
+static void test_invalid_event_rejected() {
+  SessionStore s;
+  TEST_ASSERT_EQUAL(ApplyResult::Invalid, s.apply(ev("", EventType::Stop), 1));
+  TEST_ASSERT_EQUAL(ApplyResult::Invalid, s.apply(ev("a", EventType::Unknown), 1));
+}
+
+// ---------- FR-3.1 eviction, FR-3.2 stale/drop ----------
+
+static void test_ninth_session_evicts_oldest_done() {
+  SessionStore s;
+  char id[8];
+  for (int i = 0; i < 8; i++) {
+    snprintf(id, sizeof(id), "s%d", i);
+    s.apply(ev(id, EventType::UserPromptSubmit), 1000 + i);
+  }
+  s.apply(ev("s5", EventType::Stop), 2000);
+  s.apply(ev("s2", EventType::Stop), 3000);
+  TEST_ASSERT_EQUAL(ApplyResult::Ok, s.apply(ev("new", EventType::SessionStart), 4000));
+  TEST_ASSERT_EQUAL(8, s.count());
+  TEST_ASSERT_NULL(s.find("s5"));     // oldest done
+  TEST_ASSERT_NOT_NULL(s.find("s2"));
+  TEST_ASSERT_NOT_NULL(s.find("new"));
+}
+
+static void test_full_with_no_done_refuses() {
+  SessionStore s;
+  char id[8];
+  for (int i = 0; i < 8; i++) {
+    snprintf(id, sizeof(id), "s%d", i);
+    s.apply(ev(id, EventType::UserPromptSubmit), 1000 + i);
+  }
+  TEST_ASSERT_EQUAL(ApplyResult::Full, s.apply(ev("new", EventType::SessionStart), 4000));
+}
+
+static void test_stale_and_drop() {
+  SessionStore s;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  TEST_ASSERT_FALSE(s.find("a")->stale(1000 + kStaleMs - 1));
+  TEST_ASSERT_TRUE(s.find("a")->stale(1000 + kStaleMs));
+  s.tick(1000 + kDropMs - 1);
+  TEST_ASSERT_NOT_NULL(s.find("a"));
+  s.tick(1000 + kDropMs);
+  TEST_ASSERT_NULL(s.find("a"));
+}
+
+static void test_sorted_by_urgency() {
+  SessionStore s;
+  s.apply(ev("idle", EventType::SessionStart), 1);
+  s.apply(ev("work", EventType::UserPromptSubmit), 2);
+  s.apply(ev("wait", EventType::Notification), 3);
+  s.apply(ev("appr", EventType::ApprovalCreated, "Bash"), 4);
+  s.apply(ev("done", EventType::Stop), 5);
+  Event e = ev("err", EventType::PostToolUse);
+  e.error = true;
+  s.apply(e, 6);
+  const Session* out[kMaxSessions];
+  size_t n = s.sorted(out, kMaxSessions);
+  TEST_ASSERT_EQUAL(6, n);
+  const char* expect[] = {"appr", "wait", "err", "work", "done", "idle"};
+  for (size_t i = 0; i < n; i++) TEST_ASSERT_EQUAL_STRING(expect[i], out[i]->id);
+  TEST_ASSERT_EQUAL(3, s.attentionCount());
+}
+
+static void test_copy_str_utf8_safe() {
+  char buf[5];
+  copyStr(buf, sizeof(buf), "ab\xC3\xA9xyz");  // "abé..."
+  TEST_ASSERT_EQUAL_STRING("ab\xC3\xA9", buf);
+  copyStr(buf, 4, "ab\xC3\xA9");  // would split é
+  TEST_ASSERT_EQUAL_STRING("ab", buf);
+}
+
+static void test_message_truncated_to_200() {
+  SessionStore s;
+  char big[400];
+  memset(big, 'x', sizeof(big) - 1);
+  big[sizeof(big) - 1] = 0;
+  s.apply(ev("a", EventType::Notification, nullptr, big), 1);
+  TEST_ASSERT_EQUAL(200, strlen(s.find("a")->lastMessage));
+}
+
+// ---------- API parsing ----------
+
+static void test_parse_event_ok() {
+  EventRequest r;
+  const char* b = R"({"session_id":"abc","project":"web","event":"PreToolUse","tool":"Bash","host":"mac"})";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseEvent(b, strlen(b), r));
+  TEST_ASSERT_EQUAL_STRING("abc", r.ev.sessionId);
+  TEST_ASSERT_EQUAL(EventType::PreToolUse, r.ev.type);
+  TEST_ASSERT_EQUAL_STRING("Bash", r.ev.tool);
+  TEST_ASSERT_EQUAL_STRING("mac", r.ev.host);
+}
+
+static void test_parse_event_errors() {
+  EventRequest r;
+  const char* bad = "{not json";
+  TEST_ASSERT_EQUAL(ParseStatus::BadJson, parseEvent(bad, strlen(bad), r));
+  const char* arr = "[1,2]";
+  TEST_ASSERT_EQUAL(ParseStatus::BadJson, parseEvent(arr, strlen(arr), r));
+  const char* missing = R"({"event":"Stop"})";
+  TEST_ASSERT_EQUAL(ParseStatus::MissingField, parseEvent(missing, strlen(missing), r));
+  const char* unknown = R"({"session_id":"a","event":"Bogus"})";
+  TEST_ASSERT_EQUAL(ParseStatus::BadValue, parseEvent(unknown, strlen(unknown), r));
+  const char* internal = R"({"session_id":"a","event":"ApprovalCreated"})";
+  TEST_ASSERT_EQUAL(ParseStatus::BadValue, parseEvent(internal, strlen(internal), r));
+}
+
+static void test_parse_event_error_string() {
+  EventRequest r;
+  const char* b = R"({"session_id":"a","event":"PostToolUse","error":"exit 1"})";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseEvent(b, strlen(b), r));
+  TEST_ASSERT_TRUE(r.ev.error);
+  TEST_ASSERT_EQUAL_STRING("exit 1", r.ev.message);
+}
+
+static void test_parse_legacy() {
+  EventRequest r;
+  const char* b = R"({"state":"working","text":"Building","source":"backup"})";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseLegacyStatus(b, strlen(b), r));
+  TEST_ASSERT_EQUAL_STRING("legacy:backup", r.ev.sessionId);
+  TEST_ASSERT_EQUAL_STRING("backup", r.ev.project);
+  TEST_ASSERT_TRUE(r.ev.hasExplicitState);
+  TEST_ASSERT_EQUAL(State::Working, r.ev.explicitState);
+  const char* nosrc = R"({"state":"idle"})";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseLegacyStatus(nosrc, strlen(nosrc), r));
+  TEST_ASSERT_EQUAL_STRING("legacy:default", r.ev.sessionId);
+  const char* bad = R"({"state":"approval"})";
+  TEST_ASSERT_EQUAL(ParseStatus::BadValue, parseLegacyStatus(bad, strlen(bad), r));
+  const char* none = R"({"text":"x"})";
+  TEST_ASSERT_EQUAL(ParseStatus::MissingField, parseLegacyStatus(none, strlen(none), r));
+}
+
+// ---------- token & rate limit ----------
+
+static void test_bearer() {
+  const char* tok = "abcdefghijklmnopqrstuvwx";
+  TEST_ASSERT_TRUE(bearerMatches("Bearer abcdefghijklmnopqrstuvwx", tok));
+  TEST_ASSERT_FALSE(bearerMatches("Bearer abcdefghijklmnopqrstuvwX", tok));
+  TEST_ASSERT_FALSE(bearerMatches("Bearer abcdefghijklmnopqrstuvw", tok));
+  TEST_ASSERT_FALSE(bearerMatches("Bearer abcdefghijklmnopqrstuvwxy", tok));
+  TEST_ASSERT_FALSE(bearerMatches("abcdefghijklmnopqrstuvwx", tok));
+  TEST_ASSERT_FALSE(bearerMatches(nullptr, tok));
+  TEST_ASSERT_FALSE(bearerMatches("Bearer ", ""));
+}
+
+static void test_rate_limiter() {
+  AuthRateLimiter rl;
+  uint32_t ip = 0x0A000001;
+  for (int i = 0; i < 4; i++) rl.recordFailure(ip, 1000 + i);
+  TEST_ASSERT_FALSE(rl.blocked(ip, 2000));
+  rl.recordFailure(ip, 2000);
+  TEST_ASSERT_TRUE(rl.blocked(ip, 2001));
+  TEST_ASSERT_FALSE(rl.blocked(0x0A000002, 2001));
+  TEST_ASSERT_FALSE(rl.blocked(ip, 1000 + AuthRateLimiter::kWindowMs));
+}
+
+// ---------- config ----------
+
+static uint32_t s_seed = 1;
+static uint32_t fakeRand() { s_seed = s_seed * 1103515245u + 12345u; return s_seed; }
+
+static void test_config_defaults_and_roundtrip() {
+  Config c;
+  const char* j = R"({"wifi":[{"ssid":"home","psk":"pw"}],"hostname":"desk","timezone":"CST6CDT,M3.2.0,M11.1.0",
+    "volume":"low","quiet_hours":{"start":"22:00","end":"07:30"},"brightness":9,"screen_timeout_s":60,
+    "legacy_status_enabled":false})";
+  TEST_ASSERT_TRUE(parseConfig(j, strlen(j), c));
+  TEST_ASSERT_EQUAL(1, c.wifiCount);
+  TEST_ASSERT_EQUAL_STRING("home", c.wifi[0].ssid);
+  TEST_ASSERT_EQUAL_STRING("desk", c.hostname);
+  TEST_ASSERT_EQUAL(Volume::Low, c.volume);
+  TEST_ASSERT_EQUAL(22 * 60, c.quietStartMin);
+  TEST_ASSERT_EQUAL(7 * 60 + 30, c.quietEndMin);
+  TEST_ASSERT_EQUAL(9, c.brightness);
+  TEST_ASSERT_FALSE(c.legacyStatusEnabled);
+  TEST_ASSERT_EQUAL_STRING("", c.token);
+
+  generateToken(c.token, fakeRand);
+  char buf[1024];
+  size_t n = serializeConfig(c, buf, sizeof(buf));
+  TEST_ASSERT_GREATER_THAN(0, n);
+  Config d;
+  TEST_ASSERT_TRUE(parseConfig(buf, n, d));
+  TEST_ASSERT_EQUAL_STRING(c.token, d.token);
+  TEST_ASSERT_EQUAL(c.quietStartMin, d.quietStartMin);
+  TEST_ASSERT_EQUAL_STRING("home", d.wifi[0].ssid);
+}
+
+static void test_config_invalid_values_fall_back() {
+  Config c;
+  const char* j = R"({"hostname":"bad host!","brightness":99,"volume":"loud","token":"short"})";
+  TEST_ASSERT_TRUE(parseConfig(j, strlen(j), c));
+  TEST_ASSERT_EQUAL_STRING("agentdeck", c.hostname);
+  TEST_ASSERT_EQUAL(12, c.brightness);
+  TEST_ASSERT_EQUAL(Volume::Medium, c.volume);
+  TEST_ASSERT_EQUAL_STRING("", c.token);
+  TEST_ASSERT_FALSE(parseConfig("{oops", 5, c));
+}
+
+static void test_token_generation() {
+  char t[kTokenLen];
+  generateToken(t, fakeRand);
+  TEST_ASSERT_EQUAL(24, strlen(t));
+  for (int i = 0; i < 24; i++) {
+    char ch = t[i];
+    TEST_ASSERT_TRUE((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'));
+  }
+}
+
+static void test_network_order_and_upsert() {
+  Config c;
+  setDefaults(c);
+  TEST_ASSERT_TRUE(upsertNetwork(c, "a", "1"));
+  TEST_ASSERT_TRUE(upsertNetwork(c, "b", "2"));
+  TEST_ASSERT_TRUE(upsertNetwork(c, "c", "3"));
+  markNetworkSuccess(c, 2);
+  markNetworkSuccess(c, 1);
+  uint8_t order[kMaxNetworks];
+  TEST_ASSERT_EQUAL(3, networkOrder(c, order));
+  TEST_ASSERT_EQUAL(1, order[0]);
+  TEST_ASSERT_EQUAL(2, order[1]);
+  TEST_ASSERT_EQUAL(0, order[2]);
+  // Update existing, then a 4th replaces the least recently successful ("a").
+  TEST_ASSERT_TRUE(upsertNetwork(c, "b", "new"));
+  TEST_ASSERT_EQUAL_STRING("new", c.wifi[1].psk);
+  TEST_ASSERT_TRUE(upsertNetwork(c, "d", "4"));
+  TEST_ASSERT_EQUAL_STRING("d", c.wifi[0].ssid);
+}
+
+static void test_parse_clock() {
+  TEST_ASSERT_EQUAL(0, parseClock("00:00"));
+  TEST_ASSERT_EQUAL(23 * 60 + 59, parseClock("23:59"));
+  TEST_ASSERT_EQUAL(-1, parseClock("24:00"));
+  TEST_ASSERT_EQUAL(-1, parseClock("7pm"));
+  TEST_ASSERT_EQUAL(-1, parseClock("07:00x"));
+}
+
+int main() {
+  UNITY_BEGIN();
+  RUN_TEST(test_session_start_creates_idle);
+  RUN_TEST(test_prompt_submit_working_resets_timer);
+  RUN_TEST(test_tool_use_sets_last_tool_and_history);
+  RUN_TEST(test_notification_waiting_sets_message);
+  RUN_TEST(test_approval_created_and_resolved);
+  RUN_TEST(test_stop_done);
+  RUN_TEST(test_session_end_removes_after_fade);
+  RUN_TEST(test_session_end_for_unknown_is_noop);
+  RUN_TEST(test_error_flag_sets_error);
+  RUN_TEST(test_legacy_explicit_state);
+  RUN_TEST(test_invalid_event_rejected);
+  RUN_TEST(test_ninth_session_evicts_oldest_done);
+  RUN_TEST(test_full_with_no_done_refuses);
+  RUN_TEST(test_stale_and_drop);
+  RUN_TEST(test_sorted_by_urgency);
+  RUN_TEST(test_copy_str_utf8_safe);
+  RUN_TEST(test_message_truncated_to_200);
+  RUN_TEST(test_parse_event_ok);
+  RUN_TEST(test_parse_event_errors);
+  RUN_TEST(test_parse_event_error_string);
+  RUN_TEST(test_parse_legacy);
+  RUN_TEST(test_bearer);
+  RUN_TEST(test_rate_limiter);
+  RUN_TEST(test_config_defaults_and_roundtrip);
+  RUN_TEST(test_config_invalid_values_fall_back);
+  RUN_TEST(test_token_generation);
+  RUN_TEST(test_network_order_and_upsert);
+  RUN_TEST(test_parse_clock);
+  return UNITY_END();
+}

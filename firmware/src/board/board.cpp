@@ -36,8 +36,9 @@ void begin() {
   pinMode(BOARD_TFT_BACKLIGHT, OUTPUT);
   digitalWrite(BOARD_TFT_BACKLIGHT, LOW);
 
+  // Core 3.x configures the ADC channel on first read with 11 dB attenuation
+  // (0-3.1 V), which suits the 1:2 battery divider.
   analogReadResolution(12);
-  analogSetPinAttenuation(BOARD_BAT_ADC, ADC_11db);
 }
 
 SemaphoreHandle_t spiMutex() { return s_spiMutex; }

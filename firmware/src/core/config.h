@@ -1,0 +1,62 @@
+// Device configuration model and JSON (de)serialisation (PRD FR-8). Pure C++.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+namespace core {
+
+constexpr size_t kMaxNetworks = 3;
+constexpr size_t kSsidLen = 33;     // 32 + NUL
+constexpr size_t kPskLen = 64;      // 63 + NUL
+constexpr size_t kTokenLen = 25;    // 24 + NUL (FR-8.3)
+constexpr size_t kHostnameLen = 32;
+constexpr size_t kTimezoneLen = 64;
+
+enum class Volume : uint8_t { Off, Low, Medium, High };
+
+struct WifiNetwork {
+  char ssid[kSsidLen];
+  char psk[kPskLen];
+  uint32_t lastSuccess;  // monotonically increasing counter; 0 = never
+};
+
+struct Config {
+  WifiNetwork wifi[kMaxNetworks];
+  uint8_t wifiCount;
+  char token[kTokenLen];
+  char hostname[kHostnameLen];
+  char timezone[kTimezoneLen];  // POSIX TZ string, e.g. "CST6CDT,M3.2.0,M11.1.0"
+  Volume volume;
+  int16_t quietStartMin;  // minutes after midnight, -1 = disabled
+  int16_t quietEndMin;
+  uint8_t brightness;     // 1..16
+  uint16_t screenTimeoutS;
+  bool legacyStatusEnabled;
+};
+
+void setDefaults(Config& c);
+
+// Parse JSON into c (starting from defaults). Unknown fields are ignored and
+// invalid values fall back to defaults. Returns false only if the JSON itself
+// is malformed.
+bool parseConfig(const char* json, size_t len, Config& c);
+
+// Serialise to JSON. Returns bytes written (0 if buf is too small).
+size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty = true);
+
+// Add or update a network (matched by SSID). Returns false if the list is full.
+bool upsertNetwork(Config& c, const char* ssid, const char* psk);
+
+// Mark a network as the most recently successful one.
+void markNetworkSuccess(Config& c, uint8_t index);
+
+// Indices of saved networks ordered by most recent success (FR-1.1).
+size_t networkOrder(const Config& c, uint8_t* out);
+
+// Fill token with 24 characters from [A-Za-z0-9] using rand32().
+void generateToken(char* token, uint32_t (*rand32)());
+
+// "HH:MM" -> minutes, or -1 if invalid.
+int16_t parseClock(const char* s);
+
+}  // namespace core
