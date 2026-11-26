@@ -8,6 +8,7 @@
 
 #include "../api/server.h"
 #include "../app/alerts.h"
+#include "../app/approvals.h"
 #include "../app/state.h"
 #include "../core/alerts.h"
 #include "../audio/audio.h"
@@ -61,6 +62,13 @@ static uint32_t s_formatArmedMs = 0;
 static bool s_pending = true;
 static uint32_t s_toastUntil = 0;
 
+// ---- approval modal state (FR-4.4, FR-6) -----------------------------------
+static core::Approval s_appr;      // copy of the front pending approval
+static bool s_apprActive = false;
+static size_t s_apprCount = 0;
+static uint32_t s_apprVersion = UINT32_MAX;
+static uint32_t s_modalShownMs = 0;  // FR-6.1 guard starts when it becomes visible
+
 // ---- widgets ---------------------------------------------------------------
 struct Card {
   lv_obj_t *root, *icon, *spinner, *project, *right, *detail;
@@ -73,6 +81,7 @@ static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
 static lv_obj_t* s_sBody;
 static lv_obj_t* s_toast;
 static lv_obj_t* s_flash;
+static lv_obj_t *s_modal, *s_mHead, *s_mTime, *s_mProject, *s_mBody, *s_mSummary, *s_mDetail, *s_mFoot;
 
 // ---- helpers ---------------------------------------------------------------
 static lv_obj_t* label(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
@@ -234,6 +243,55 @@ static void buildSettings(lv_obj_t* scr) {
   s_sBody = wrapLabel(s_settings, &lv_font_montserrat_14, theme::kText);
   lv_obj_t* foot = wrapLabel(s_settings, &lv_font_montserrat_12, theme::kMuted);
   lv_label_set_text(foot, "Editable settings arrive in M5. Left or Backspace: back.");
+}
+
+static void buildModal(lv_obj_t* scr) {
+  s_modal = panel(scr);
+  lv_obj_set_style_bg_color(s_modal, lv_color_hex(theme::kBg), 0);
+  lv_obj_set_style_bg_opa(s_modal, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t* head = lv_obj_create(s_modal);
+  lv_obj_remove_style_all(head);
+  lv_obj_set_size(head, kW, 26);
+  lv_obj_set_style_bg_color(head, lv_color_hex(theme::kRed), 0);
+  lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
+  s_mHead = label(head, &lv_font_montserrat_16, 0xFFFFFF);
+  lv_obj_align(s_mHead, LV_ALIGN_LEFT_MID, 8, 0);
+  s_mTime = label(head, &lv_font_montserrat_16, 0xFFFFFF);
+  lv_obj_align(s_mTime, LV_ALIGN_RIGHT_MID, -8, 0);
+
+  s_mProject = label(s_modal, &lv_font_montserrat_14, theme::kMuted);
+  lv_obj_set_pos(s_mProject, 10, 32);
+  lv_obj_set_width(s_mProject, kW - 20);
+  lv_label_set_long_mode(s_mProject, LV_LABEL_LONG_DOT);
+
+  s_mBody = lv_obj_create(s_modal);
+  lv_obj_remove_style_all(s_mBody);
+  lv_obj_set_pos(s_mBody, 0, 52);
+  lv_obj_set_size(s_mBody, kW, kH - kBarH - 52 - 34);
+  lv_obj_set_flex_flow(s_mBody, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_hor(s_mBody, 10, 0);
+  lv_obj_set_style_pad_row(s_mBody, 6, 0);
+  lv_obj_set_scroll_dir(s_mBody, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(s_mBody, LV_SCROLLBAR_MODE_ACTIVE);
+  s_mSummary = wrapLabel(s_mBody, &lv_font_montserrat_16, theme::kText);
+  s_mDetail = wrapLabel(s_mBody, &lv_font_montserrat_12, theme::kMuted);
+
+  lv_obj_t* foot = lv_obj_create(s_modal);
+  lv_obj_remove_style_all(foot);
+  lv_obj_set_size(foot, kW, 34);
+  lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_color(foot, lv_color_hex(theme::kCard), 0);
+  lv_obj_set_style_bg_opa(foot, LV_OPA_COVER, 0);
+  lv_obj_t* yes = label(foot, &lv_font_montserrat_20, theme::kGreen);
+  lv_label_set_text(yes, "Y  allow");
+  lv_obj_align(yes, LV_ALIGN_CENTER, -70, 0);
+  lv_obj_t* no = label(foot, &lv_font_montserrat_20, theme::kRed);
+  lv_label_set_text(no, "N  deny");
+  lv_obj_align(no, LV_ALIGN_CENTER, 70, 0);
+  s_mFoot = foot;
+  lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void buildFlash() {
@@ -456,6 +514,47 @@ static void renderSettings() {
   setText(s_sBody, buf);
 }
 
+static bool refreshApproval(uint32_t now) {
+  bool changed = app::withAll([](core::SessionStore&, core::ApprovalQueue& q) {
+    if (q.version() == s_apprVersion) return false;
+    s_apprVersion = q.version();
+    const core::Approval* f = q.front();
+    s_apprCount = q.pendingCount();
+    bool wasId = s_apprActive;
+    char prevId[core::kApprovalIdLen];
+    memcpy(prevId, s_appr.id, sizeof(prevId));
+    s_apprActive = f != nullptr;
+    if (f) s_appr = *f;
+    // A different approval at the front gets a fresh keypress guard.
+    return !wasId || !f || strcmp(prevId, f->id) != 0;
+  });
+  if (changed && s_apprActive) {
+    s_modalShownMs = now;
+    lv_obj_scroll_to_y(s_mBody, 0, LV_ANIM_OFF);
+    Serial.printf("[approval] showing %s %s: %s\n", s_appr.id, s_appr.tool, s_appr.summary);
+  }
+  show(s_modal, s_apprActive);
+  return changed;
+}
+
+static void renderModal(uint32_t now) {
+  if (!s_apprActive) return;
+  char buf[96];
+  if (s_apprCount > 1) snprintf(buf, sizeof(buf), LV_SYMBOL_WARNING " %s   1 of %u", s_appr.tool, (unsigned)s_apprCount);
+  else snprintf(buf, sizeof(buf), LV_SYMBOL_WARNING " %s", s_appr.tool);
+  setText(s_mHead, buf);
+  snprintf(buf, sizeof(buf), "%u s", (unsigned)((s_appr.remainingMs(now) + 999) / 1000));
+  setText(s_mTime, buf);
+  if (s_appr.host[0]) snprintf(buf, sizeof(buf), "%s  on %s", s_appr.project[0] ? s_appr.project : "(unknown)", s_appr.host);
+  else snprintf(buf, sizeof(buf), "%s", s_appr.project[0] ? s_appr.project : "(unknown)");
+  setText(s_mProject, buf);
+  setText(s_mSummary, s_appr.summary[0] ? s_appr.summary : "(no summary)");
+  setText(s_mDetail, s_appr.detail);
+  // FR-6.1: keys are ignored for the first 500 ms; show that by dimming.
+  bool armed = now - s_modalShownMs >= core::kKeyGuardMs;
+  lv_obj_set_style_opa(s_mFoot, armed ? LV_OPA_COVER : LV_OPA_30, 0);
+}
+
 static void render(uint32_t now) {
   fixSelection();
   renderBar(now);
@@ -589,6 +688,30 @@ static void renderFlash(uint32_t now) {
   show(s_flash, ((s_flashUntil - now) / kFlashPeriodMs) % 2 == 0);
 }
 
+static void modalInput(int k, const input::Trackball& tb, uint32_t now) {
+  int dy = tb.down - tb.up;
+  if (dy) lv_obj_scroll_by_bounded(s_mBody, 0, -dy * 14, LV_ANIM_ON);
+  int c = tolower(k);
+  if (c != 'y' && c != 'n') return;
+  if (now - s_modalShownMs < core::kKeyGuardMs) {
+    Serial.printf("[approval] %c ignored (guard)\n", c);
+    return;
+  }
+  bool allow = c == 'y';
+  char id[core::kApprovalIdLen];
+  memcpy(id, s_appr.id, sizeof(id));
+  char tool[core::kToolLen];
+  memcpy(tool, s_appr.tool, sizeof(tool));
+  if (approvals::decide(id, allow)) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), allow ? LV_SYMBOL_OK " Allowed %s" : LV_SYMBOL_CLOSE " Denied %s", tool);
+    toast(buf);
+  } else {
+    toast("That request already ended");
+  }
+  s_pending = true;
+}
+
 static void handleInput(uint32_t now) {
   int k = input::readKey();
   input::Trackball tb = input::readTrackball();
@@ -601,10 +724,15 @@ static void handleInput(uint32_t now) {
     s_boost = false;
     wake(now);
     s_vAccum = s_hAccum = 0;
+    s_modalShownMs = now;  // the modal only became visible now
     return;
   }
   s_lastActivity = now;
   if (s_screen == core::Screen::Dim) power(now);
+  if (s_apprActive) {
+    modalInput(k, tb, now);
+    return;
+  }
 
   if (moved) {
     if (now - s_lastTrackball > kTrackballIdleMs) s_vAccum = s_hAccum = 0;
@@ -674,6 +802,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   buildIdle(scr);
   buildDetail(scr);
   buildSettings(scr);
+  buildModal(scr);
   buildFlash();
   buildToast();
   setView(View::Home);
@@ -691,6 +820,7 @@ void loop() {
   if (sec) {
     lastSec = now;
     if (app::withStore([now](core::SessionStore& st) { return st.tick(now); })) s_pending = true;
+    approvals::tick();
   }
   if (s_pending || sec) {
     s_pending = false;
@@ -700,7 +830,9 @@ void loop() {
     core::Alert a = s_tracker.update(ptrs, s_n, now);
     if (a != core::Alert::None) raiseAlert(a, now);
     render(now);
+    refreshApproval(now);
   }
+  renderModal(now);
   power(now);
   renderFlash(now);
   if (s_toastUntil && (int32_t)(now - s_toastUntil) >= 0) {

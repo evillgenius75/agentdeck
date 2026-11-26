@@ -4,6 +4,7 @@
 #include <ESPAsyncWebServer.h>
 #include <WiFi.h>
 
+#include "../app/approvals.h"
 #include "../app/state.h"
 #include "../board/board.h"
 #include "../core/api.h"
@@ -209,6 +210,155 @@ static void handleSessionsDelete(AsyncWebServerRequest* req) {
   sendJson(req, 200, d);
 }
 
+// ---- approvals (FR-2, FR-6) -------------------------------------------------
+// Long-polls are paused requests answered later from the UI task by loop(),
+// so no handler ever blocks the async_tcp task.
+static constexpr uint32_t kMaxWaitS = 25;
+static constexpr size_t kMaxWaiters = 8;
+struct Waiter {
+  bool used;
+  char id[core::kApprovalIdLen];
+  uint32_t deadlineMs;
+  AsyncWebServerRequestPtr req;
+};
+static Waiter s_waiters[kMaxWaiters];
+static SemaphoreHandle_t s_waitMutex;
+
+static String idFromUrl(AsyncWebServerRequest* req, const char* prefix) {
+  String url = req->url();
+  size_t n = strlen(prefix);
+  if (!url.startsWith(prefix) || url.length() <= n) return String();
+  return req->urlDecode(url.substring(n));
+}
+
+static void sendApproval(AsyncWebServerRequest* req, const core::Approval& a) {
+  JsonDocument d;
+  core::writeApproval(a, app::nowMs(), d.to<JsonObject>());
+  sendJson(req, 200, d);
+}
+
+// Copy of an approval's state for answering outside the store lock.
+static bool lookupApproval(const char* id, core::Approval* out) {
+  return app::withAll([&](core::SessionStore&, core::ApprovalQueue& q) {
+    const core::Approval* a = q.find(id);
+    if (a) {
+      out->used = true;
+      memcpy(out->id, a->id, sizeof(out->id));
+      out->decision = a->decision;
+      out->createdMs = a->createdMs;
+      out->timeoutMs = a->timeoutMs;
+    }
+    return a != nullptr;
+  });
+}
+
+static void handleApprovalCreate(AsyncWebServerRequest* req) {
+  s_requests++;
+  if (!authorize(req)) return;
+  Body* b = requireBody(req);
+  if (!b) return;
+  std::unique_ptr<core::ApprovalBody> ab(new core::ApprovalBody());
+  core::ParseStatus ps = core::parseApproval(b->data, b->len, *ab);
+  if (ps != core::ParseStatus::Ok) {
+    sendError(req, 400, parseError(ps));
+    return;
+  }
+  char id[core::kApprovalIdLen];
+  if (approvals::create(ab->req, id, sizeof(id)) != approvals::CreateResult::Ok) {
+    sendError(req, 503, "too many pending approvals");
+    return;
+  }
+  app::notify(app::Change::Sessions);
+  JsonDocument d;
+  d["id"] = id;
+  sendJson(req, 201, d);
+}
+
+static void handleApprovalGet(AsyncWebServerRequest* req) {
+  s_requests++;
+  if (!authorize(req)) return;
+  String id = idFromUrl(req, "/api/v1/approvals/");
+  core::Approval a{};
+  if (id.isEmpty() || !lookupApproval(id.c_str(), &a)) {
+    sendError(req, 404, "no such approval");
+    return;
+  }
+  uint32_t wait = 0;
+  if (const AsyncWebParameter* p = req->getParam("wait")) wait = (uint32_t)p->value().toInt();
+  if (wait > kMaxWaitS) wait = kMaxWaitS;
+  if (a.decision != core::Decision::Pending || wait == 0) {
+    sendApproval(req, a);
+    return;
+  }
+  uint32_t now = app::nowMs();
+  uint32_t deadline = now + wait * 1000u;
+  // Answer at expiry at the latest (the queue expires it on the next tick).
+  uint32_t expiry = now + a.remainingMs(now) + 1500;
+  if ((int32_t)(expiry - deadline) < 0) deadline = expiry;
+  xSemaphoreTake(s_waitMutex, portMAX_DELAY);
+  Waiter* w = nullptr;
+  for (auto& x : s_waiters)
+    if (!x.used) { w = &x; break; }
+  if (w) {
+    w->used = true;
+    core::copyStr(w->id, sizeof(w->id), id.c_str());
+    w->deadlineMs = deadline;
+    w->req = req->pause();
+  }
+  xSemaphoreGive(s_waitMutex);
+  if (!w) sendApproval(req, a);  // no free slot: answer now, the hook re-polls
+}
+
+static void handleApprovalDelete(AsyncWebServerRequest* req) {
+  s_requests++;
+  if (!authorize(req)) return;
+  String id = idFromUrl(req, "/api/v1/approvals/");
+  core::Approval a{};
+  if (id.isEmpty() || !lookupApproval(id.c_str(), &a)) {
+    sendError(req, 404, "no such approval");
+    return;
+  }
+  if (approvals::cancel(id.c_str())) {
+    app::notify(app::Change::Sessions);
+    lookupApproval(id.c_str(), &a);
+  }
+  sendApproval(req, a);  // idempotent: reports the final state
+}
+
+void loop() {
+  uint32_t now = app::nowMs();
+  struct Ready {
+    char id[core::kApprovalIdLen];
+    AsyncWebServerRequestPtr req;
+  };
+  Ready ready[kMaxWaiters];
+  size_t n = 0;
+  xSemaphoreTake(s_waitMutex, portMAX_DELAY);
+  for (auto& w : s_waiters) {
+    if (!w.used) continue;
+    if (w.req.expired()) {  // client went away
+      w = Waiter{};
+      continue;
+    }
+    core::Approval a{};
+    bool found = lookupApproval(w.id, &a);
+    if (!found || a.decision != core::Decision::Pending || (int32_t)(now - w.deadlineMs) >= 0) {
+      memcpy(ready[n].id, w.id, sizeof(w.id));
+      ready[n].req = std::move(w.req);
+      n++;
+      w = Waiter{};
+    }
+  }
+  xSemaphoreGive(s_waitMutex);
+  for (size_t i = 0; i < n; i++) {
+    auto req = ready[i].req.lock();
+    if (!req) continue;
+    core::Approval a{};
+    if (lookupApproval(ready[i].id, &a)) sendApproval(req.get(), a);
+    else sendError(req.get(), 404, "no such approval");
+  }
+}
+
 static void handleHealth(AsyncWebServerRequest* req) {
   s_requests++;
   JsonDocument d;
@@ -228,10 +378,15 @@ static void handleHealth(AsyncWebServerRequest* req) {
   if (epoch) d["time"] = epoch;
   else d["time"] = nullptr;
   d["sessions"] = app::withStore([](core::SessionStore& s) { return (uint32_t)s.count(); });
+  d["pending_approvals"] = app::withAll([](core::SessionStore&, core::ApprovalQueue& q) { return (uint32_t)q.pendingCount(); });
   sendJson(req, 200, d);
 }
 
 void begin() {
+  s_waitMutex = xSemaphoreCreateMutex();
+  s_server.on("/api/v1/approvals", HTTP_POST, handleApprovalCreate, nullptr, collectBody);
+  s_server.on("/api/v1/approvals", HTTP_GET, handleApprovalGet);
+  s_server.on("/api/v1/approvals", HTTP_DELETE, handleApprovalDelete);
   s_server.on("/api/v1/health", HTTP_GET, handleHealth);
   s_server.on("/api/v1/events", HTTP_POST, handleEvents, nullptr, collectBody);
   // Registered on the collection path: the library also routes

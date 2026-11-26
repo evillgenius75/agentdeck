@@ -1,0 +1,367 @@
+"""Tests for host/agentdeck_hook.py (PRD testing strategy: summaries, masking,
+timeouts, unreachable device, allow/deny/expired output, fail-safe paths)."""
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOOK = os.path.join(HERE, "..", "agentdeck_hook.py")
+sys.path.insert(0, os.path.join(HERE, ".."))
+import agentdeck_hook as hook  # noqa: E402
+
+TOKEN = "testtoken123456789012345"
+
+
+class FakeDeck:
+    """Minimal AgentDeck API: records requests; approvals resolve to `decision`
+    after `decide_after` seconds ("pending" never resolves)."""
+
+    def __init__(self, decision="allow", decide_after=0.2, create_status=201):
+        self.decision = decision
+        self.decide_after = decide_after
+        self.create_status = create_status
+        self.requests = []
+        self.created_at = None
+        self.cancelled = False
+        deck = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, code, obj=None):
+                data = json.dumps(obj).encode() if obj is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _auth(self):
+                return self.headers.get("Authorization") == "Bearer " + TOKEN
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                deck.requests.append(("POST", self.path, body))
+                if not self._auth():
+                    return self._send(401)
+                if self.path == "/api/v1/approvals":
+                    if deck.create_status != 201:
+                        return self._send(deck.create_status, {"error": "x"})
+                    deck.created_at = time.monotonic()
+                    return self._send(201, {"id": "abc123"})
+                self._send(200, {"ok": True})
+
+            def do_GET(self):
+                deck.requests.append(("GET", self.path, None))
+                if not self._auth():
+                    return self._send(401)
+                if self.path.startswith("/api/v1/approvals/abc123"):
+                    wait = 0
+                    if "wait=" in self.path:
+                        wait = int(self.path.split("wait=")[1])
+                    end = time.monotonic() + min(wait, 2)
+                    while True:
+                        if deck.cancelled:
+                            return self._send(200, {"id": "abc123", "decision": "cancelled"})
+                        ready = time.monotonic() - deck.created_at >= deck.decide_after
+                        if ready and deck.decision != "pending":
+                            return self._send(200, {"id": "abc123", "decision": deck.decision})
+                        if time.monotonic() >= end:
+                            return self._send(200, {"id": "abc123", "decision": "pending"})
+                        time.sleep(0.02)
+                self._send(200, {"sessions": []})
+
+            def do_DELETE(self):
+                deck.requests.append(("DELETE", self.path, None))
+                deck.cancelled = True
+                self._send(200, {"id": "abc123", "decision": "cancelled"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.delenv("AGENTDECK_URL", raising=False)
+    monkeypatch.delenv("AGENTDECK_TOKEN", raising=False)
+    return tmp_path
+
+
+def use(monkeypatch, url, token=TOKEN):
+    monkeypatch.setenv("AGENTDECK_URL", url)
+    monkeypatch.setenv("AGENTDECK_TOKEN", token)
+
+
+def perm_event(tool="Bash", tool_input=None):
+    return {
+        "session_id": "s1",
+        "cwd": "/home/me/projects/widget",
+        "hook_event_name": "PermissionRequest",
+        "tool_name": tool,
+        "tool_input": tool_input if tool_input is not None else {"command": "rm -rf build", "description": "Clean"},
+    }
+
+
+def run(event):
+    out = io.StringIO()
+    assert hook.run_hook(io.StringIO(json.dumps(event)), out) == 0
+    return out.getvalue()
+
+
+# ---- summaries, masking, truncation -------------------------------------------
+
+def test_summary_per_tool():
+    assert hook.summarize("Bash", {"command": "ls  -la\n /tmp"}) == "ls -la /tmp"
+    assert hook.summarize("Edit", {"file_path": "/a/b.py", "old_string": "x"}) == "/a/b.py"
+    assert hook.summarize("Write", {"file_path": "/a/c.txt", "content": "hi"}) == "/a/c.txt"
+    assert hook.summarize("WebFetch", {"url": "https://example.com", "prompt": "p"}) == "https://example.com"
+    assert hook.summarize("mcp__github__get_issue", {"owner": "acme", "n": 3}) == "mcp__github__get_issue: acme"
+    assert hook.summarize("Weird", {}) == "Weird"
+    assert len(hook.summarize("Bash", {"command": "x" * 500})) == hook.SUMMARY_MAX_CHARS
+
+
+@pytest.mark.parametrize("text,leak", [
+    ("curl -H 'Authorization: Bearer abcdef1234567890' x", "abcdef1234567890"),
+    ("export API_KEY=supersecretvalue && run", "supersecretvalue"),
+    ("GITHUB_TOKEN=ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa git push", "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ("psql postgres://admin:hunter2@db/prod", "hunter2"),
+    ('{"password": "p@ss word"}', "p@ss word"),
+    ("key sk-ant-api03-abcdefghijklmnop", "sk-ant-api03-abcdefghijklmnop"),
+    ("aws AKIAABCDEFGHIJKLMNOP", "AKIAABCDEFGHIJKLMNOP"),
+    ("https://x.io/cb?access_token=zzz111&ok=1", "zzz111"),
+])
+def test_mask_secrets(text, leak):
+    masked = hook.mask_secrets(text)
+    assert leak not in masked
+    assert "***" in masked
+
+
+def test_mask_keeps_ordinary_text():
+    s = "git commit -m 'fix login page' && npm test -- --watch=false"
+    assert hook.mask_secrets(s) == s
+
+
+def test_detail_truncated_to_1kb_utf8():
+    d = hook.build_detail("Write", {"file_path": "/f", "content": "é" * 2000})
+    assert len(d.encode("utf-8")) <= hook.DETAIL_MAX_BYTES
+    d.encode("utf-8")  # still valid UTF-8
+
+
+def test_detail_masks():
+    d = hook.build_detail("Bash", {"command": "TOKEN=abc123secret ./deploy"})
+    assert "abc123secret" not in d
+
+
+# ---- approval bridge ------------------------------------------------------------
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+def test_allow_and_deny_output(env, monkeypatch, decision):
+    deck = FakeDeck(decision=decision)
+    try:
+        use(monkeypatch, deck.url)
+        out = json.loads(run(perm_event()))
+        d = out["hookSpecificOutput"]
+        assert d["hookEventName"] == "PermissionRequest"
+        assert d["decision"]["behavior"] == decision
+        if decision == "deny":
+            assert d["decision"]["message"] == "Denied from AgentDeck"
+        created = [r for r in deck.requests if r[0] == "POST"][0][2]
+        assert created["summary"] == "rm -rf build"
+        assert created["project"] == "widget"
+        assert created["timeout_s"] == 60
+    finally:
+        deck.close()
+
+
+@pytest.mark.parametrize("decision", ["expired", "cancelled"])
+def test_expired_or_cancelled_gives_no_decision(env, monkeypatch, decision):
+    deck = FakeDeck(decision=decision)
+    try:
+        use(monkeypatch, deck.url)
+        assert run(perm_event()) == ""
+    finally:
+        deck.close()
+
+
+def test_timeout_gives_no_decision_and_cancels(env, monkeypatch):
+    deck = FakeDeck(decision="pending")
+    try:
+        use(monkeypatch, deck.url)
+        (env / "config.json").write_text(json.dumps({"approval_timeout_s": 1}))
+        monkeypatch.setattr(hook, "POLL_WAIT_S", 1)
+        monkeypatch.setattr(hook, "MIN_APPROVAL_TIMEOUT_S", 1)
+        monkeypatch.setattr(hook, "APPROVAL_GRACE_S", 0)
+        t0 = time.monotonic()
+        assert run(perm_event()) == ""
+        assert time.monotonic() - t0 < 4
+        assert any(r[0] == "DELETE" for r in deck.requests)
+    finally:
+        deck.close()
+
+
+def test_unreachable_device_no_decision_fast(env, monkeypatch):
+    use(monkeypatch, "http://127.0.0.1:9")  # closed port: connection refused
+    t0 = time.monotonic()
+    assert run(perm_event()) == ""
+    assert time.monotonic() - t0 < 1.5
+
+
+def test_bad_token_no_decision(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url, token="wrong")
+        assert run(perm_event()) == ""
+    finally:
+        deck.close()
+
+
+def test_device_full_no_decision(env, monkeypatch):
+    deck = FakeDeck(create_status=503)
+    try:
+        use(monkeypatch, deck.url)
+        assert run(perm_event()) == ""
+    finally:
+        deck.close()
+
+
+def test_skipped_tools_never_reach_device(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        assert run(perm_event("ExitPlanMode", {"plan": "x"})) == ""
+        assert deck.requests == []
+    finally:
+        deck.close()
+
+
+def test_no_config_no_output(env):
+    assert run(perm_event()) == ""
+
+
+def test_garbage_stdin_is_safe(env, monkeypatch):
+    use(monkeypatch, "http://127.0.0.1:9")
+    out = io.StringIO()
+    assert hook.run_hook(io.StringIO("not json"), out) == 0
+    assert out.getvalue() == ""
+
+
+def test_sigterm_sends_delete_and_no_output(env):
+    deck = FakeDeck(decision="pending")
+    try:
+        e = dict(os.environ, AGENTDECK_URL=deck.url, AGENTDECK_TOKEN=TOKEN,
+                 AGENTDECK_CONFIG=str(env / "config.json"))
+        p = subprocess.Popen([sys.executable, HOOK], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e)
+        p.stdin.write(json.dumps(perm_event()).encode())
+        p.stdin.close()
+        deadline = time.monotonic() + 5
+        while deck.created_at is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=5)
+        assert out == b""
+        assert p.returncode == 0
+        assert any(r[0] == "DELETE" and r[1] == "/api/v1/approvals/abc123" for r in deck.requests)
+    finally:
+        deck.close()
+
+
+# ---- status events ----------------------------------------------------------------
+
+def test_status_event_body(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        ev = {"session_id": "s9", "cwd": "/x/proj", "hook_event_name": "PreToolUse",
+              "tool_name": "Bash", "tool_input": {"command": "ls"}}
+        assert run(ev) == ""
+        method, path, body = deck.requests[0]
+        assert (method, path) == ("POST", "/api/v1/events")
+        assert body["event"] == "PreToolUse" and body["tool"] == "Bash" and body["project"] == "proj"
+    finally:
+        deck.close()
+
+
+def test_failure_events_map_to_error(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        run({"session_id": "s", "cwd": "/p", "hook_event_name": "PostToolUseFailure", "tool_name": "Bash",
+             "error": "Exit code 1\nboom"})
+        body = deck.requests[-1][2]
+        assert body["event"] == "PostToolUse" and body["error"] == "Exit code 1"
+        run({"session_id": "s", "cwd": "/p", "hook_event_name": "PostToolUseFailure", "tool_name": "Bash",
+             "error": "Interrupted", "is_interrupt": True})
+        assert "error" not in deck.requests[-1][2]
+    finally:
+        deck.close()
+
+
+def test_stop_message_and_notification(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        run({"session_id": "s", "cwd": "/p", "hook_event_name": "Stop", "last_assistant_message": "\nAll done.\nMore"})
+        assert deck.requests[-1][2]["message"] == "All done."
+        run({"session_id": "s", "cwd": "/p", "hook_event_name": "Notification", "message": "Claude needs your permission",
+             "notification_type": "permission_prompt"})
+        assert deck.requests[-1][2]["event"] == "Notification"
+    finally:
+        deck.close()
+
+
+def test_status_unreachable_is_fast(env, monkeypatch):
+    # 10.255.255.1 is non-routable: the connect attempt hangs until our timeout.
+    use(monkeypatch, "http://10.255.255.1:8080")
+    t0 = time.monotonic()
+    assert run({"session_id": "s", "cwd": "/p", "hook_event_name": "Stop"}) == ""
+    assert time.monotonic() - t0 < 1.2
+
+
+def test_status_reachable_is_quick(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        t0 = time.monotonic()
+        run({"session_id": "s", "cwd": "/p", "hook_event_name": "UserPromptSubmit", "prompt": "hi"})
+        assert time.monotonic() - t0 < 0.05  # HI-2: under 50 ms when reachable
+    finally:
+        deck.close()
+
+
+def test_legacy_target_gets_status_format(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        (env / "config.json").write_text(json.dumps({"targets": [{"url": deck.url, "kind": "legacy"}]}))
+        run({"session_id": "s", "cwd": "/p/zed", "hook_event_name": "Notification", "message": "waiting for you"})
+        method, path, body = deck.requests[-1]
+        assert path == "/status" and body == {"source": "zed", "state": "waiting", "text": "waiting for you"}
+        # Legacy targets never receive approvals.
+        assert run(perm_event()) == ""
+    finally:
+        deck.close()
+
+
+def test_unknown_event_ignored(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        assert run({"session_id": "s", "hook_event_name": "CwdChanged"}) == ""
+        assert deck.requests == []
+    finally:
+        deck.close()

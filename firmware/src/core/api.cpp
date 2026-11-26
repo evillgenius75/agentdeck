@@ -67,6 +67,32 @@ ParseStatus parseLegacyStatus(const char* body, size_t len, EventRequest& out) {
   return ParseStatus::Ok;
 }
 
+ParseStatus parseApproval(const char* body, size_t len, ApprovalBody& out) {
+  out.req = ApprovalRequest{};
+  if (deserializeJson(out.doc, body, len) != DeserializationError::Ok) return ParseStatus::BadJson;
+  if (!out.doc.is<JsonObject>()) return ParseStatus::BadJson;
+  JsonObjectConst o = out.doc.as<JsonObjectConst>();
+  const char* sid = optStr(o["session_id"]);
+  const char* tool = optStr(o["tool"]);
+  if (!sid || !*sid || !tool || !*tool) return ParseStatus::MissingField;
+  JsonVariantConst t = o["timeout_s"];
+  if (!t.isNull() && !t.is<int64_t>()) return ParseStatus::BadValue;
+  out.req.sessionId = sid;
+  out.req.tool = tool;
+  out.req.project = optStr(o["project"]);
+  out.req.host = optStr(o["host"]);
+  out.req.summary = optStr(o["summary"]);
+  out.req.detail = optStr(o["detail"]);
+  out.req.timeoutS = clampApprovalTimeout(t.isNull() ? 0 : t.as<int64_t>());
+  return ParseStatus::Ok;
+}
+
+void writeApproval(const Approval& a, uint32_t nowMs, JsonObject out) {
+  out["id"] = a.id;
+  out["decision"] = decisionName(a.decision);
+  out["remaining_s"] = a.decision == Decision::Pending ? (a.remainingMs(nowMs) + 999) / 1000 : 0;
+}
+
 bool bearerMatches(const char* headerValue, const char* expectedToken) {
   if (!headerValue || !expectedToken || !*expectedToken) return false;
   static const char kPrefix[] = "Bearer ";

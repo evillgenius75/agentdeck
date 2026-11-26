@@ -7,6 +7,7 @@
 namespace app {
 
 static core::SessionStore* s_store = nullptr;
+static core::ApprovalQueue* s_approvals = nullptr;
 static SemaphoreHandle_t s_mutex = nullptr;
 static QueueHandle_t s_changes = nullptr;
 static core::Config s_config;
@@ -16,11 +17,15 @@ void begin() {
   void* mem = heap_caps_malloc(sizeof(core::SessionStore), MALLOC_CAP_SPIRAM);
   if (!mem) mem = malloc(sizeof(core::SessionStore));
   s_store = new (mem) core::SessionStore();
+  void* amem = heap_caps_malloc(sizeof(core::ApprovalQueue), MALLOC_CAP_SPIRAM);
+  if (!amem) amem = malloc(sizeof(core::ApprovalQueue));
+  s_approvals = new (amem) core::ApprovalQueue();
   s_mutex = xSemaphoreCreateMutex();
   s_changes = xQueueCreate(32, sizeof(Change));
 }
 
 core::SessionStore& storeUnsafe() { return *s_store; }
+core::ApprovalQueue& approvalsUnsafe() { return *s_approvals; }
 SemaphoreHandle_t storeMutex() { return s_mutex; }
 
 void notify(Change c) { xQueueSend(s_changes, &c, 0); }

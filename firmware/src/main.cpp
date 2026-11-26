@@ -1,4 +1,4 @@
-// AgentDeck M3: session UI with alerts and screen power.
+// AgentDeck M4: session UI, alerts and keyboard approvals.
 // Arduino's loop task (core 1) is the UI task and the only LVGL caller; the
 // HTTP server runs on core 0 (PRD threading rules).
 #include <Arduino.h>
@@ -52,5 +52,6 @@ void setup() {
 void loop() {
   wifi_manager::loop();
   console::loop();
-  ui::loop();  // waits up to 5 ms on the change queue
+  api::loop();  // answer finished approval long-polls
+  ui::loop();   // waits up to 5 ms on the change queue
 }

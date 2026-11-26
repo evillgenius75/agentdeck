@@ -493,8 +493,96 @@ static void test_parse_wav() {
   TEST_ASSERT_FALSE(parseWav((const uint8_t*)"RIFX....WAVE", 12, &w));
 }
 
+static ApprovalRequest areq(const char* sid, const char* tool = "Bash", uint32_t timeoutS = 60) {
+  ApprovalRequest r{};
+  r.sessionId = sid; r.tool = tool; r.project = "proj"; r.summary = "ls -la"; r.detail = "detail"; r.timeoutS = timeoutS;
+  return r;
+}
+
+static void test_approval_queue_fifo_and_decide() {
+  ApprovalQueue q;
+  TEST_ASSERT_NOT_NULL(q.create(areq("s1"), "aaaa", 1000));
+  TEST_ASSERT_NOT_NULL(q.create(areq("s2"), "bbbb", 2000));
+  TEST_ASSERT_EQUAL(2, q.pendingCount());
+  TEST_ASSERT_EQUAL_STRING("aaaa", q.front()->id);
+  TEST_ASSERT_NULL(q.decide("bbbb", true, 3000));           // only the front can be decided
+  Approval* a = q.decide("aaaa", false, 3000);
+  TEST_ASSERT_NOT_NULL(a);
+  TEST_ASSERT_EQUAL(Decision::Deny, a->decision);
+  TEST_ASSERT_EQUAL_STRING("bbbb", q.front()->id);
+  TEST_ASSERT_EQUAL(Decision::Allow, q.decide("bbbb", true, 3500)->decision);
+  TEST_ASSERT_NULL(q.front());
+  TEST_ASSERT_EQUAL(Decision::Deny, q.find("aaaa")->decision);  // still visible to late polls
+}
+
+static void test_approval_expiry_never_allows() {
+  ApprovalQueue q;
+  q.create(areq("s1", "Bash", 10), "aaaa", 1000);
+  int expired = 0;
+  TEST_ASSERT_FALSE(q.tick(10999, [&](Approval&) { expired++; }));
+  TEST_ASSERT_TRUE(q.tick(11000, [&](Approval&) { expired++; }));
+  TEST_ASSERT_EQUAL(1, expired);
+  TEST_ASSERT_EQUAL(Decision::Expired, q.find("aaaa")->decision);
+  TEST_ASSERT_NULL(q.decide("aaaa", true, 11001));          // too late for a keypress
+  TEST_ASSERT_EQUAL(Decision::Expired, q.find("aaaa")->decision);
+}
+
+static void test_approval_cancel_and_purge() {
+  ApprovalQueue q;
+  q.create(areq("s1"), "aaaa", 1000);
+  TEST_ASSERT_TRUE(q.sessionHasPending("s1"));
+  TEST_ASSERT_NOT_NULL(q.cancel("aaaa", 2000));
+  TEST_ASSERT_NULL(q.cancel("aaaa", 2001));                 // already resolved
+  TEST_ASSERT_FALSE(q.sessionHasPending("s1"));
+  // Not purged until logged, then kept for kKeepResolvedMs.
+  q.tick(2000 + kKeepResolvedMs, [](Approval&) {});
+  TEST_ASSERT_NOT_NULL(q.find("aaaa"));
+  q.forEachUnlogged([](Approval& a) { a.logged = true; });
+  q.tick(2000 + kKeepResolvedMs, [](Approval&) {});
+  TEST_ASSERT_NULL(q.find("aaaa"));
+}
+
+static void test_approval_pending_limit() {
+  ApprovalQueue q;
+  char id[8];
+  for (int i = 0; i < (int)kMaxPending; i++) {
+    snprintf(id, sizeof id, "id%d", i);
+    TEST_ASSERT_NOT_NULL(q.create(areq("s"), id, 1000));
+  }
+  TEST_ASSERT_NULL(q.create(areq("s"), "over", 1000));
+}
+
+static void test_approval_timeout_clamp() {
+  TEST_ASSERT_EQUAL_UINT32(60, clampApprovalTimeout(0));
+  TEST_ASSERT_EQUAL_UINT32(5, clampApprovalTimeout(1));
+  TEST_ASSERT_EQUAL_UINT32(600, clampApprovalTimeout(100000));
+  TEST_ASSERT_EQUAL_UINT32(90, clampApprovalTimeout(90));
+}
+
+static void test_parse_approval() {
+  ApprovalBody b;
+  const char* ok = "{\"session_id\":\"s\",\"tool\":\"Bash\",\"summary\":\"ls\",\"timeout_s\":30}";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseApproval(ok, strlen(ok), b));
+  TEST_ASSERT_EQUAL_STRING("Bash", b.req.tool);
+  TEST_ASSERT_EQUAL_UINT32(30, b.req.timeoutS);
+  const char* noTool = "{\"session_id\":\"s\"}";
+  TEST_ASSERT_EQUAL(ParseStatus::MissingField, parseApproval(noTool, strlen(noTool), b));
+  const char* badT = "{\"session_id\":\"s\",\"tool\":\"Bash\",\"timeout_s\":\"x\"}";
+  TEST_ASSERT_EQUAL(ParseStatus::BadValue, parseApproval(badT, strlen(badT), b));
+  TEST_ASSERT_EQUAL(ParseStatus::BadJson, parseApproval("{", 1, b));
+  const char* dflt = "{\"session_id\":\"s\",\"tool\":\"Bash\"}";
+  parseApproval(dflt, strlen(dflt), b);
+  TEST_ASSERT_EQUAL_UINT32(60, b.req.timeoutS);
+}
+
 int main() {
   UNITY_BEGIN();
+  RUN_TEST(test_approval_queue_fifo_and_decide);
+  RUN_TEST(test_approval_expiry_never_allows);
+  RUN_TEST(test_approval_cancel_and_purge);
+  RUN_TEST(test_approval_pending_limit);
+  RUN_TEST(test_approval_timeout_clamp);
+  RUN_TEST(test_parse_approval);
   RUN_TEST(test_alert_on_state_entry);
   RUN_TEST(test_alert_priority);
   RUN_TEST(test_approval_repeats_every_15s);

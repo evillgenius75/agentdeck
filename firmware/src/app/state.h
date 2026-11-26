@@ -6,6 +6,7 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 
+#include "../core/approvals.h"
 #include "../core/config.h"
 #include "../core/session_store.h"
 
@@ -19,7 +20,12 @@ void begin();
 template <typename Fn>
 auto withStore(Fn fn) -> decltype(fn(*(core::SessionStore*)nullptr));
 
+// Run fn with exclusive access to sessions and approvals (same mutex).
+template <typename Fn>
+auto withAll(Fn fn) -> decltype(fn(*(core::SessionStore*)nullptr, *(core::ApprovalQueue*)nullptr));
+
 core::SessionStore& storeUnsafe();
+core::ApprovalQueue& approvalsUnsafe();
 SemaphoreHandle_t storeMutex();
 
 // Post a change notification (non-blocking; drops if the queue is full,
@@ -48,6 +54,15 @@ auto withStore(Fn fn) -> decltype(fn(*(core::SessionStore*)nullptr)) {
     ~Lock() { xSemaphoreGive(storeMutex()); }
   } lock;
   return fn(storeUnsafe());
+}
+
+template <typename Fn>
+auto withAll(Fn fn) -> decltype(fn(*(core::SessionStore*)nullptr, *(core::ApprovalQueue*)nullptr)) {
+  struct Lock {
+    Lock() { xSemaphoreTake(storeMutex(), portMAX_DELAY); }
+    ~Lock() { xSemaphoreGive(storeMutex()); }
+  } lock;
+  return fn(storeUnsafe(), approvalsUnsafe());
 }
 
 }  // namespace app

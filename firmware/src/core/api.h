@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "approvals.h"
 #include "session_store.h"
 
 namespace core {
@@ -26,6 +27,17 @@ ParseStatus parseEvent(const char* body, size_t len, EventRequest& out);
 // Legacy Pi Zero POST /status {"state","text","source"}.
 // Source defaults to "default"; the session id is "legacy:<source>".
 ParseStatus parseLegacyStatus(const char* body, size_t len, EventRequest& out);
+
+// POST /api/v1/approvals
+// {"session_id","project"?,"host"?,"tool","summary"?,"detail"?,"timeout_s"?}
+struct ApprovalBody {
+  JsonDocument doc;
+  ApprovalRequest req{};
+};
+ParseStatus parseApproval(const char* body, size_t len, ApprovalBody& out);
+
+// GET /api/v1/approvals/{id}: {"id","decision","remaining_s"}
+void writeApproval(const Approval& a, uint32_t nowMs, JsonObject out);
 
 // Compare an "Authorization" header value against "Bearer <token>" in time
 // independent of where the first mismatch is. Empty expected token never
