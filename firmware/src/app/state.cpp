@@ -37,4 +37,19 @@ uint32_t epochNow() {
   return t > 1700000000 ? (uint32_t)t : 0;
 }
 
+static volatile uint32_t s_muteUntil = 0;
+static volatile bool s_muted = false;
+
+void muteFor(uint32_t ms) {
+  s_muteUntil = millis() + ms;
+  s_muted = true;
+}
+
+void unmute() { s_muted = false; }
+
+bool muted() {
+  if (s_muted && (int32_t)(millis() - s_muteUntil) >= 0) s_muted = false;
+  return s_muted;
+}
+
 }  // namespace app

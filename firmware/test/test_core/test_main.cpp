@@ -4,6 +4,7 @@
 
 #include "core/api.h"
 #include "core/config.h"
+#include "core/format.h"
 #include "core/session_store.h"
 
 using namespace core;
@@ -357,8 +358,41 @@ static void test_parse_clock() {
   TEST_ASSERT_EQUAL(-1, parseClock("07:00x"));
 }
 
+static void test_format_duration() {
+  char b[16];
+  formatDuration(0, b, sizeof b); TEST_ASSERT_EQUAL_STRING("0s", b);
+  formatDuration(59999, b, sizeof b); TEST_ASSERT_EQUAL_STRING("59s", b);
+  formatDuration(65000, b, sizeof b); TEST_ASSERT_EQUAL_STRING("1m 05s", b);
+  formatDuration(3600000 + 5 * 60000, b, sizeof b); TEST_ASSERT_EQUAL_STRING("1h 05m", b);
+  formatDuration(2u * 86400000u + 3u * 3600000u, b, sizeof b); TEST_ASSERT_EQUAL_STRING("2d 03h", b);
+}
+
+static void test_short_id() {
+  char b[12];
+  shortId("0123456789abcdef", b, sizeof b); TEST_ASSERT_EQUAL_STRING("01234567", b);
+  shortId("abc", b, sizeof b); TEST_ASSERT_EQUAL_STRING("abc", b);
+  char tiny[4];
+  shortId("0123456789", tiny, sizeof tiny); TEST_ASSERT_EQUAL_STRING("012", tiny);
+}
+
+static void test_card_detail_and_elapsed() {
+  SessionStore s;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  s.apply(ev("a", EventType::PreToolUse, "Bash"), 2000);
+  TEST_ASSERT_EQUAL_STRING("Bash", cardDetail(*s.find("a")));
+  TEST_ASSERT_EQUAL_UINT32(4000, cardElapsedMs(*s.find("a"), 5000));  // working since 1000
+  s.apply(ev("a", EventType::Notification, nullptr, "needs input"), 6000);
+  TEST_ASSERT_EQUAL_STRING("needs input", cardDetail(*s.find("a")));
+  s.apply(ev("a", EventType::Stop), 9000);
+  TEST_ASSERT_EQUAL_UINT32(8000, cardElapsedMs(*s.find("a"), 60000));  // run time, frozen
+  TEST_ASSERT_EQUAL_STRING("Bash", cardDetail(*s.find("a")));
+}
+
 int main() {
   UNITY_BEGIN();
+  RUN_TEST(test_format_duration);
+  RUN_TEST(test_short_id);
+  RUN_TEST(test_card_detail_and_elapsed);
   RUN_TEST(test_session_start_creates_idle);
   RUN_TEST(test_prompt_submit_working_resets_timer);
   RUN_TEST(test_tool_use_sets_last_tool_and_history);

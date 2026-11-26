@@ -36,6 +36,11 @@ inline uint32_t nowMs() { return millis(); }
 // Unix time in seconds, or 0 if NTP hasn't synced yet.
 uint32_t epochNow();
 
+// Alert mute (FR-7.2 "M"): silences tones until the given monotonic time.
+void muteFor(uint32_t ms);
+void unmute();
+bool muted();
+
 template <typename Fn>
 auto withStore(Fn fn) -> decltype(fn(*(core::SessionStore*)nullptr)) {
   struct Lock {
