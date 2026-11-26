@@ -21,7 +21,8 @@ except ImportError:
 
 def command(port, payload, timeout=5.0):
     port.reset_input_buffer()
-    port.write((json.dumps(payload) + "\n").encode())
+    # Leading newline terminates any partial line already in the device's buffer.
+    port.write(("\n" + json.dumps(payload) + "\n").encode())
     deadline = time.time() + timeout
     buf = b""
     while time.time() < deadline:
@@ -39,14 +40,9 @@ def main():
     ap.add_argument("--port", default="/dev/ttyACM0")
     args = ap.parse_args()
 
-    # Opening the port must not toggle DTR/RTS, which would reset the board.
-    port = serial.Serial()
-    port.port = args.port
-    port.baudrate = 115200
-    port.timeout = 0.2
-    port.dtr = False
-    port.rts = False
-    port.open()
+    # Leave DTR/RTS at their defaults (both asserted). Driving DTR low while
+    # RTS is high is the ESP32-S3 USB reset sequence and reboots the board.
+    port = serial.Serial(args.port, 115200, timeout=0.2)
 
     ssid = input("Wi-Fi network name (SSID): ").strip()
     if not ssid:

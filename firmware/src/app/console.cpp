@@ -18,7 +18,12 @@ static void reply(const JsonDocument& d) {
   Serial.println();
 }
 
-static void handle(const String& line) {
+static void handle(const String& raw) {
+  // Ignore anything before the first '{': when a host opens the port, the tty
+  // can briefly echo our own log output back to us, leaving junk in the line.
+  int start = raw.indexOf('{');
+  if (start < 0) return;
+  String line = raw.substring(start);
   JsonDocument in, out;
   if (deserializeJson(in, line) != DeserializationError::Ok) {
     out["ok"] = false;
