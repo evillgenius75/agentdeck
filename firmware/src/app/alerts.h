@@ -2,6 +2,7 @@
 // built-in tone fallbacks, honouring volume, mute and quiet hours.
 #pragma once
 #include "../core/alerts.h"
+#include "../core/config.h"
 
 namespace alerts {
 
@@ -11,6 +12,9 @@ void begin();
 
 // True if sound is currently allowed (volume not off, not muted, not in quiet hours).
 bool soundAllowed();
+
+// Speaker level (0..100) for a volume setting.
+uint8_t volumePercent(core::Volume v);
 bool inQuietHours();
 
 // Play the alert's sound if allowed. Returns true if something was queued.

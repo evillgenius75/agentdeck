@@ -17,18 +17,23 @@
 #include "../input/input.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
+#include "../storage/logger.h"
 #include "../storage/sdcard.h"
 #include "port.h"
+#include "settings.h"
+#include "textentry.h"
+#include "wizard.h"
 #include "theme.h"
+#include "widgets.h"
 
 namespace ui {
 
 using core::Session;
 using core::State;
 
-enum class View : uint8_t { Home, Detail, Settings };
+enum class View : uint8_t { Home, Detail, Overlay };  // Overlay: settings or wizard
 
-static constexpr int kW = 320, kH = 240, kBarH = 20, kCardH = 48;
+static constexpr int kCardH = 48;
 static constexpr int kTicksPerStep = 2;  // trackball edges per list step
 static constexpr int kTicksHoriz = 3;    // edges for back/open (less twitchy)
 static constexpr uint32_t kTrackballIdleMs = 400;
@@ -75,43 +80,14 @@ struct Card {
 };
 static Card s_cards[core::kMaxSessions];
 static lv_obj_t *s_barTime, *s_barAttn, *s_barMute, *s_barWifi, *s_barBatt;
-static lv_obj_t *s_list, *s_idle, *s_detail, *s_settings;
+static lv_obj_t *s_list, *s_idle, *s_detail;
 static lv_obj_t *s_idleClock, *s_idleDate, *s_idleNet, *s_idleHint;
 static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
-static lv_obj_t* s_sBody;
 static lv_obj_t* s_toast;
 static lv_obj_t* s_flash;
 static lv_obj_t *s_modal, *s_mHead, *s_mTime, *s_mProject, *s_mBody, *s_mSummary, *s_mDetail, *s_mFoot;
 
 // ---- helpers ---------------------------------------------------------------
-static lv_obj_t* label(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
-  lv_obj_t* l = lv_label_create(parent);
-  lv_obj_set_style_text_font(l, font, 0);
-  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
-  lv_label_set_text(l, "");
-  return l;
-}
-
-static void setText(lv_obj_t* l, const char* text) {
-  // Avoid needless redraws: only touch the label when the text changes.
-  const char* cur = lv_label_get_text(l);
-  if (cur && strcmp(cur, text) == 0) return;
-  lv_label_set_text(l, text);
-}
-
-static lv_obj_t* panel(lv_obj_t* parent) {
-  lv_obj_t* o = lv_obj_create(parent);
-  lv_obj_remove_style_all(o);
-  lv_obj_set_size(o, kW, kH - kBarH);
-  lv_obj_set_pos(o, 0, kBarH);
-  return o;
-}
-
-static void show(lv_obj_t* o, bool visible) {
-  if (visible) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
-}
-
 static bool sdFormattable() {
   auto s = sdcard::status();
   return s == sdcard::Status::NotFat32 || s == sdcard::Status::MountFailed;
@@ -210,23 +186,6 @@ static void buildIdle(lv_obj_t* scr) {
   lv_obj_align(s_idleHint, LV_ALIGN_BOTTOM_MID, 0, -8);
 }
 
-static lv_obj_t* wrapLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
-  lv_obj_t* l = label(parent, font, color);
-  lv_obj_set_width(l, lv_pct(100));
-  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
-  return l;
-}
-
-static lv_obj_t* scrollPanel(lv_obj_t* scr) {
-  lv_obj_t* p = panel(scr);
-  lv_obj_set_flex_flow(p, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_all(p, 10, 0);
-  lv_obj_set_style_pad_row(p, 6, 0);
-  lv_obj_set_scroll_dir(p, LV_DIR_VER);
-  lv_obj_set_scrollbar_mode(p, LV_SCROLLBAR_MODE_ACTIVE);
-  return p;
-}
-
 static void buildDetail(lv_obj_t* scr) {
   s_detail = scrollPanel(scr);
   s_dTitle = wrapLabel(s_detail, &lv_font_montserrat_20, theme::kText);
@@ -234,15 +193,6 @@ static void buildDetail(lv_obj_t* scr) {
   s_dMeta = wrapLabel(s_detail, &lv_font_montserrat_12, theme::kMuted);
   s_dMsg = wrapLabel(s_detail, &lv_font_montserrat_14, theme::kText);
   s_dTools = wrapLabel(s_detail, &lv_font_montserrat_12, theme::kMuted);
-}
-
-static void buildSettings(lv_obj_t* scr) {
-  s_settings = scrollPanel(scr);
-  lv_obj_t* title = wrapLabel(s_settings, &lv_font_montserrat_20, theme::kText);
-  lv_label_set_text(title, LV_SYMBOL_SETTINGS " Device info");
-  s_sBody = wrapLabel(s_settings, &lv_font_montserrat_14, theme::kText);
-  lv_obj_t* foot = wrapLabel(s_settings, &lv_font_montserrat_12, theme::kMuted);
-  lv_label_set_text(foot, "Editable settings arrive in M5. Left or Backspace: back.");
 }
 
 static void buildModal(lv_obj_t* scr) {
@@ -442,7 +392,7 @@ static void renderIdle() {
     snprintf(buf, sizeof(buf), "No sessions\nWi-Fi: %s", wifi_manager::stateName(ws));
   }
   setText(s_idleNet, buf);
-  if (ws == wifi_manager::State::NoNetworks) setText(s_idleHint, "Add Wi-Fi: python3 tools/provision.py");
+  if (ws == wifi_manager::State::NoNetworks) setText(s_idleHint, "No Wi-Fi saved: press S, then Wi-Fi networks");
   else if (sdFormattable()) setText(s_idleHint, "SD not FAT32: press F twice to format");
   else setText(s_idleHint, "");
 }
@@ -455,8 +405,7 @@ static void setView(View v) {
   show(s_list, home && s_n > 0);
   show(s_idle, home && s_n == 0);
   show(s_detail, v == View::Detail);
-  show(s_settings, v == View::Settings);
-  if (v != View::Home) lv_obj_scroll_to_y(v == View::Detail ? s_detail : s_settings, 0, LV_ANIM_OFF);
+  if (v == View::Detail) lv_obj_scroll_to_y(s_detail, 0, LV_ANIM_OFF);
 }
 
 static void renderDetail(uint32_t now) {
@@ -499,21 +448,6 @@ static void renderDetail(uint32_t now) {
   setText(s_dTools, buf);
 }
 
-static void renderSettings() {
-  auto& cfg = app::config();
-  char buf[400];
-  bool up = wifi_manager::state() == wifi_manager::State::Connected;
-  String wifi = up ? wifi_manager::ssid() + " (" + wifi_manager::rssi() + " dBm)"
-                   : String(wifi_manager::stateName(wifi_manager::state()));
-  snprintf(buf, sizeof(buf),
-           "Version  %s\nURL  http://%s.local:%u\nIP  %s\nToken  %s\nWi-Fi  %s\nSD  %s   Config  %s\nFree heap  %u KB   "
-           "PSRAM  %u KB",
-           AGENTDECK_VERSION, cfg.hostname, (unsigned)api::kPort, up ? wifi_manager::ip().c_str() : "-", cfg.token,
-           wifi.c_str(), sdcard::statusText(sdcard::status()), s_cfgSource, (unsigned)(ESP.getFreeHeap() / 1024),
-           (unsigned)(ESP.getFreePsram() / 1024));
-  setText(s_sBody, buf);
-}
-
 static bool refreshApproval(uint32_t now) {
   bool changed = app::withAll([](core::SessionStore&, core::ApprovalQueue& q) {
     if (q.version() == s_apprVersion) return false;
@@ -531,7 +465,7 @@ static bool refreshApproval(uint32_t now) {
   if (changed && s_apprActive) {
     s_modalShownMs = now;
     lv_obj_scroll_to_y(s_mBody, 0, LV_ANIM_OFF);
-    Serial.printf("[approval] showing %s %s: %s\n", s_appr.id, s_appr.tool, s_appr.summary);
+    logger::printf("[approval] showing %s %s: %s\n", s_appr.id, s_appr.tool, s_appr.summary);
   }
   show(s_modal, s_apprActive);
   return changed;
@@ -566,8 +500,6 @@ static void render(uint32_t now) {
   } else if (s_view == View::Detail) {
     renderDetail(now);
     if (s_view == View::Home) render(now);  // session vanished
-  } else {
-    renderSettings();
   }
 }
 
@@ -594,8 +526,7 @@ static void moveSelection(int steps) {
     renderCards(millis());
     lv_obj_scroll_to_view(s_cards[s_sel].root, LV_ANIM_ON);
   } else {
-    lv_obj_t* p = s_view == View::Detail ? s_detail : s_settings;
-    lv_obj_scroll_by_bounded(p, 0, -steps * 28, LV_ANIM_ON);
+    lv_obj_scroll_by_bounded(s_detail, 0, -steps * 28, LV_ANIM_ON);
   }
 }
 
@@ -621,8 +552,8 @@ static void homeKey(int k, uint32_t now) {
   char buf[48];
   switch (tolower(k)) {
     case 's':
-      setView(View::Settings);
-      renderSettings();
+      setView(View::Overlay);
+      settings::open([] { goHome(); });
       break;
     case 'd': {
       if (s_n == 0) break;
@@ -668,7 +599,7 @@ static void stopFlash() {
 
 static void raiseAlert(core::Alert a, uint32_t now) {
   bool sound = alerts::play(a);
-  Serial.printf("[alert] %s%s\n", core::alertName(a), sound ? "" : " (silent)");
+  logger::printf("[alert] %s%s\n", core::alertName(a), sound ? "" : " (silent)");
   s_boost = true;  // FR-5.3: wake at full brightness
   wake(now);
   if (a == core::Alert::Waiting || a == core::Alert::Approval) {  // FR-5.2
@@ -694,7 +625,7 @@ static void modalInput(int k, const input::Trackball& tb, uint32_t now) {
   int c = tolower(k);
   if (c != 'y' && c != 'n') return;
   if (now - s_modalShownMs < core::kKeyGuardMs) {
-    Serial.printf("[approval] %c ignored (guard)\n", c);
+    logger::printf("[approval] %c ignored (guard)\n", c);
     return;
   }
   bool allow = c == 'y';
@@ -734,26 +665,46 @@ static void handleInput(uint32_t now) {
     return;
   }
 
+  // Text entry takes the raw keys and trackball (cursor movement).
+  if (textentry::active()) {
+    textentry::input(k, tb);
+    return;
+  }
+
+  // Convert trackball edges into list steps and left/right gestures.
+  Nav nav{0, 0, tb.pressed};
   if (moved) {
     if (now - s_lastTrackball > kTrackballIdleMs) s_vAccum = s_hAccum = 0;
     s_lastTrackball = now;
     s_vAccum += tb.down - tb.up;
     s_hAccum += tb.right - tb.left;
-    int steps = s_vAccum / kTicksPerStep;
-    if (steps) {
-      s_vAccum -= steps * kTicksPerStep;
+    nav.steps = s_vAccum / kTicksPerStep;
+    if (nav.steps) {
+      s_vAccum -= nav.steps * kTicksPerStep;
       s_hAccum = 0;
-      moveSelection(steps);
     } else if (s_hAccum <= -kTicksHoriz) {
       s_hAccum = s_vAccum = 0;
-      if (s_view != View::Home) goHome();
+      nav.horiz = -1;
     } else if (s_hAccum >= kTicksHoriz) {
       s_hAccum = s_vAccum = 0;
-      if (s_view == View::Home) openDetail();
+      nav.horiz = 1;
     }
   }
 
-  if (tb.pressed || k == '\r') {
+  if (wizard::active()) {
+    wizard::input(k, nav, now);
+    return;
+  }
+  if (settings::active()) {
+    settings::input(k, nav, now);
+    return;
+  }
+
+  if (nav.steps) moveSelection(nav.steps);
+  else if (nav.horiz < 0 && s_view != View::Home) goHome();
+  else if (nav.horiz > 0 && s_view == View::Home) openDetail();
+
+  if (nav.press || k == '\r') {
     if (s_view == View::Home) openDetail();
     else goHome();
   } else if (k == 0x08 || k == 0x1B) {
@@ -787,6 +738,28 @@ void toast(const char* text) {
 
 void previewAlert(core::Alert a) { raiseAlert(a, millis()); }
 
+static void openWizard();
+
+// FR-4.7: also run the wizard when no saved network has connected within a
+// minute of boot (once per boot, and only from Home).
+static void autoWizard(uint32_t now) {
+  static bool done = false;
+  static bool everConnected = false;
+  if (wifi_manager::state() == wifi_manager::State::Connected) everConnected = true;
+  if (done || everConnected || now < 60000) return;
+  done = true;
+  if (app::config().wifiCount > 0 && s_view == View::Home && !s_apprActive) {
+    logger::printf("[wizard] no network connected within 60 s; opening setup");
+    openWizard();
+  }
+}
+
+// The wizard returns to Home when it closes.
+static void openWizard() {
+  setView(View::Overlay);
+  wizard::open([] { goHome(); });
+}
+
 void begin(TDeckDisplay& tft, const char* configSource) {
   s_cfgSource = configSource;
   port::begin(tft);
@@ -801,11 +774,15 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   buildList(scr);
   buildIdle(scr);
   buildDetail(scr);
-  buildSettings(scr);
+  settings::build(scr, configSource);
+  wizard::build(scr);
+  textentry::build(scr);
   buildModal(scr);
   buildFlash();
   buildToast();
   setView(View::Home);
+  settings::applyTimezone();
+  if (app::config().wifiCount == 0) openWizard();  // FR-4.7: first boot
   s_lastActivity = millis();
   render(millis());
   lv_refr_now(nullptr);
@@ -821,6 +798,11 @@ void loop() {
     lastSec = now;
     if (app::withStore([now](core::SessionStore& st) { return st.tick(now); })) s_pending = true;
     approvals::tick();
+    static uint8_t flushTick = 0;
+    if (++flushTick >= 3) {  // write buffered log lines every ~3 s
+      flushTick = 0;
+      logger::flush();
+    }
   }
   if (s_pending || sec) {
     s_pending = false;
@@ -832,6 +814,9 @@ void loop() {
     render(now);
     refreshApproval(now);
   }
+  wizard::render(now);
+  settings::render(now);
+  autoWizard(now);
   renderModal(now);
   power(now);
   renderFlash(now);

@@ -13,6 +13,7 @@
 #include "input/input.h"
 #include "net/wifi_manager.h"
 #include "storage/config_store.h"
+#include "storage/logger.h"
 #include "storage/sdcard.h"
 #include "ui/ui.h"
 
@@ -31,9 +32,10 @@ void setup() {
 
   app::begin();
   auto sd = sdcard::mount();
-  Serial.printf("[boot] SD: %s\n", sdcard::statusText(sd));
+  logger::begin();
+  logger::printf("[boot] AgentDeck %s, SD: %s", AGENTDECK_VERSION, sdcard::statusText(sd));
   auto src = config_store::load(app::config());
-  Serial.printf("[boot] config from %s, hostname %s, %u network(s)\n", config_store::sourceName(src),
+  logger::printf("[boot] config from %s, hostname %s, %u network(s)\n", config_store::sourceName(src),
                 app::config().hostname, (unsigned)app::config().wifiCount);
 
   input::begin();
@@ -46,7 +48,7 @@ void setup() {
 
   wifi_manager::begin();
   api::begin();
-  Serial.printf("[boot] ready in %lu ms, heap %u\n", millis() - t0, (unsigned)ESP.getFreeHeap());
+  logger::printf("[boot] ready in %lu ms, heap %u\n", millis() - t0, (unsigned)ESP.getFreeHeap());
 }
 
 void loop() {

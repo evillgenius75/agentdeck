@@ -8,6 +8,7 @@
 #include "../audio/audio.h"
 #include "../board/board.h"
 #include "../core/wav.h"
+#include "../storage/logger.h"
 #include "../storage/sdcard.h"
 #include "state.h"
 
@@ -48,12 +49,12 @@ static void loadClip(Alert a) {
     memmove(buf, buf + w.dataOffset, w.dataBytes);
     s_clips[(int)a].pcm = (int16_t*)buf;
     s_clips[(int)a].samples = w.dataBytes / 2;
-    Serial.printf("[alerts] %s: %s (%u ms)\n", core::alertName(a), path,
+    logger::printf("[alerts] %s: %s (%u ms)\n", core::alertName(a), path,
                   (unsigned)(w.dataBytes / 2 * 1000 / audio::kSampleRate));
     return;
   }
   free(buf);
-  Serial.printf("[alerts] %s: %s ignored (need 16 kHz mono 16-bit PCM, <= 4 s); using built-in tone\n",
+  logger::printf("[alerts] %s: %s ignored (need 16 kHz mono 16-bit PCM, <= 4 s); using built-in tone\n",
                 core::alertName(a), path);
 }
 
@@ -62,14 +63,16 @@ void begin() {
   for (Alert a : {Alert::Done, Alert::Error, Alert::Waiting, Alert::Approval}) loadClip(a);
 }
 
-static uint8_t volumePct() {
-  switch (app::config().volume) {
+uint8_t volumePercent(core::Volume v) {
+  switch (v) {
     case core::Volume::Low: return 25;
     case core::Volume::Medium: return 55;
     case core::Volume::High: return 100;
     default: return 0;
   }
 }
+
+static uint8_t volumePct() { return volumePercent(app::config().volume); }
 
 bool inQuietHours() {
   if (!app::epochNow()) return false;  // unknown time: never silence

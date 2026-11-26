@@ -2,19 +2,16 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <SD.h>
 #include <esp_random.h>
 
 #include "../board/board.h"
+#include "../storage/logger.h"
 #include "../storage/sdcard.h"
 #include "state.h"
 
 namespace approvals {
 
-static constexpr const char* kLogDir = "/agentdeck/logs";
 static constexpr const char* kLogPath = "/agentdeck/logs/decisions.jsonl";
-static constexpr const char* kLogOld = "/agentdeck/logs/decisions.1.jsonl";
-static constexpr size_t kLogMaxBytes = 1024 * 1024;
 
 static void sessionEvent(core::SessionStore& s, const core::Approval& a, core::EventType t, uint32_t now) {
   core::Event ev{};
@@ -74,21 +71,11 @@ struct LogEntry {
 };
 
 static void appendLog(const LogEntry* entries, size_t n) {
-  if (!n || sdcard::status() != sdcard::Status::Ok) return;
-  xSemaphoreTake(board::spiMutex(), portMAX_DELAY);
-  if (!SD.exists(kLogDir)) SD.mkdir(kLogDir);
-  File f = SD.open(kLogPath, FILE_APPEND);
-  if (f && f.size() > kLogMaxBytes) {
-    f.close();
-    SD.remove(kLogOld);
-    SD.rename(kLogPath, kLogOld);
-    f = SD.open(kLogPath, FILE_APPEND);
+  for (size_t i = 0; i < n; i++) {
+    char line[sizeof(entries[i].line) + 1];
+    int len = snprintf(line, sizeof(line), "%s\n", entries[i].line);
+    logger::appendRolling(kLogPath, line, len);
   }
-  if (f) {
-    for (size_t i = 0; i < n; i++) f.println(entries[i].line);
-    f.close();
-  }
-  xSemaphoreGive(board::spiMutex());
 }
 
 void tick() {
@@ -118,7 +105,7 @@ void tick() {
   });
   if (changed) app::notify(app::Change::Approvals);
   appendLog(pending, n);
-  for (size_t i = 0; i < n; i++) Serial.printf("[approval] %s\n", pending[i].line);
+  for (size_t i = 0; i < n; i++) logger::printf("[approval] %s\n", pending[i].line);
 }
 
 }  // namespace approvals

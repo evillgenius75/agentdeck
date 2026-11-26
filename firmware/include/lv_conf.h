@@ -5,8 +5,14 @@
 
 #define LV_COLOR_DEPTH 16
 
-// Use the ESP heap (large blocks go to PSRAM automatically).
-#define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
+// LVGL's own allocator, with its pool in PSRAM so widgets don't eat the
+// internal RAM that Wi-Fi and the web server need. (Draw buffers are
+// allocated separately in internal DMA RAM; see ui/port.cpp.)
+#define LV_USE_STDLIB_MALLOC LV_STDLIB_BUILTIN
+#define LV_MEM_SIZE (256 * 1024U)
+#define LV_MEM_ADR 0
+#define LV_MEM_POOL_INCLUDE <esp_heap_caps.h>
+#define LV_MEM_POOL_ALLOC(size) heap_caps_malloc(size, MALLOC_CAP_SPIRAM)
 #define LV_USE_STDLIB_STRING LV_STDLIB_CLIB
 #define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
 

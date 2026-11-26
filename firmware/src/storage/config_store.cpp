@@ -110,4 +110,18 @@ const char* sourceName(Source s) {
   return "?";
 }
 
+void erase() {
+  {
+    Preferences p;
+    if (p.begin(kNvsNs, false)) {
+      p.remove(kNvsKey);
+      p.end();
+    }
+  }
+  if (sdcard::status() == sdcard::Status::Ok) {
+    BusLock lock;
+    SD.remove(kPath);
+  }
+}
+
 }  // namespace config_store

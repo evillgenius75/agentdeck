@@ -15,4 +15,8 @@ bool save(const core::Config& cfg);
 
 const char* sourceName(Source s);
 
+// Factory reset: delete the config from SD and NVS. The next boot starts
+// from defaults (new token, no networks).
+void erase();
+
 }  // namespace config_store
