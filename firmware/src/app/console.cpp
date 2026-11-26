@@ -6,6 +6,8 @@
 #include "../api/server.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
+#include "../ui/ui.h"
+#include "alerts.h"
 #include "state.h"
 
 namespace console {
@@ -42,6 +44,20 @@ static void handle(const String& raw) {
     out["ip"] = wifi_manager::ip();
     out["wifi"] = wifi_manager::stateName(wifi_manager::state());
     out["token"] = cfg.token;
+    const char* vols[] = {"off", "low", "medium", "high"};
+    out["volume"] = vols[(int)cfg.volume];
+    out["quiet_start_min"] = cfg.quietStartMin;
+    out["quiet_end_min"] = cfg.quietEndMin;
+    out["brightness"] = cfg.brightness;
+    out["screen_timeout_s"] = cfg.screenTimeoutS;
+    out["muted"] = app::muted();
+    out["quiet_now"] = alerts::inQuietHours();
+    if (app::epochNow()) {
+      time_t t = time(nullptr);
+      struct tm lt;
+      localtime_r(&t, &lt);
+      out["minute_of_day"] = lt.tm_hour * 60 + lt.tm_min;
+    }
   } else if (strcmp(cmd, "wifi_add") == 0) {
     const char* ssid = in["ssid"] | "";
     const char* psk = in["psk"] | "";
@@ -58,6 +74,36 @@ static void handle(const String& raw) {
     memset(cfg.wifi, 0, sizeof(cfg.wifi));
     out["ok"] = config_store::save(cfg);
     wifi_manager::reload();
+  } else if (strcmp(cmd, "alert") == 0) {
+    // Test hook (M3): {"cmd":"alert","kind":"waiting|approval|done|error"}
+    core::Alert a = core::parseAlert(in["kind"] | "");
+    out["ok"] = a != core::Alert::None;
+    if (a != core::Alert::None) {
+      out["source"] = alerts::source(a);
+      out["sound"] = alerts::soundAllowed();
+      ui::previewAlert(a);
+    } else {
+      out["error"] = "kind must be waiting, approval, done or error";
+    }
+  } else if (strcmp(cmd, "set") == 0) {
+    // Test hook (M3) until the M5 settings screen: volume / quiet hours /
+    // brightness / screen timeout. Saved to SD + NVS.
+    bool ok = true;
+    if (in["volume"].is<const char*>()) {
+      const char* v = in["volume"];
+      const char* names[] = {"off", "low", "medium", "high"};
+      bool found = false;
+      for (int i = 0; i < 4; i++)
+        if (strcmp(v, names[i]) == 0) cfg.volume = (core::Volume)i, found = true;
+      ok &= found;
+    }
+    if (in["quiet_start"].is<const char*>()) cfg.quietStartMin = core::parseClock(in["quiet_start"]);
+    if (in["quiet_end"].is<const char*>()) cfg.quietEndMin = core::parseClock(in["quiet_end"]);
+    if (in["quiet_off"] | false) cfg.quietStartMin = cfg.quietEndMin = -1;
+    if (in["brightness"].is<int>()) cfg.brightness = constrain((int)in["brightness"], 1, 16);
+    if (in["screen_timeout_s"].is<int>()) cfg.screenTimeoutS = constrain((int)in["screen_timeout_s"], 0, 3600);
+    ok = ok && config_store::save(cfg);
+    out["ok"] = ok;
   } else {
     out["ok"] = false;
     out["error"] = "unknown cmd";

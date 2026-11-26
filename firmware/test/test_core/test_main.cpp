@@ -5,6 +5,8 @@
 #include "core/api.h"
 #include "core/config.h"
 #include "core/format.h"
+#include "core/alerts.h"
+#include "core/wav.h"
 #include "core/session_store.h"
 
 using namespace core;
@@ -388,8 +390,118 @@ static void test_card_detail_and_elapsed() {
   TEST_ASSERT_EQUAL_STRING("Bash", cardDetail(*s.find("a")));
 }
 
+static Alert track(AlertTracker& t, SessionStore& s, uint32_t now) {
+  const Session* p[kMaxSessions];
+  size_t n = s.sorted(p, kMaxSessions);
+  return t.update(p, n, now);
+}
+
+static Event approvalEv(const char* id) {
+  Event e = ev(id, EventType::Unknown);
+  e.hasExplicitState = true;
+  e.explicitState = State::Approval;
+  return e;
+}
+
+static void test_alert_on_state_entry() {
+  SessionStore s; AlertTracker t;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  TEST_ASSERT_EQUAL(Alert::None, track(t, s, 1000));
+  s.apply(ev("a", EventType::Notification, nullptr, "hi"), 2000);
+  TEST_ASSERT_EQUAL(Alert::Waiting, track(t, s, 2000));
+  TEST_ASSERT_EQUAL(Alert::None, track(t, s, 2500));          // no repeat for waiting
+  s.apply(ev("a", EventType::PreToolUse, "Bash"), 3000);
+  TEST_ASSERT_EQUAL(Alert::None, track(t, s, 3000));          // working: silent
+  s.apply(ev("a", EventType::Stop), 4000);
+  TEST_ASSERT_EQUAL(Alert::Done, track(t, s, 4000));
+  Event err = ev("b", EventType::PostToolUse, "Bash"); err.error = true;
+  s.apply(err, 5000);
+  TEST_ASSERT_EQUAL(Alert::Error, track(t, s, 5000));          // new session already in error
+}
+
+static void test_alert_priority() {
+  SessionStore s; AlertTracker t;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  s.apply(ev("b", EventType::UserPromptSubmit), 1000);
+  track(t, s, 1000);
+  s.apply(ev("a", EventType::Stop), 2000);
+  s.apply(ev("b", EventType::Notification), 2000);
+  TEST_ASSERT_EQUAL(Alert::Waiting, track(t, s, 2000));
+}
+
+static void test_approval_repeats_every_15s() {
+  SessionStore s; AlertTracker t;
+  s.apply(ev("a", EventType::UserPromptSubmit), 1000);
+  track(t, s, 1000);
+  s.apply(approvalEv("a"), 2000);
+  TEST_ASSERT_EQUAL(Alert::Approval, track(t, s, 2000));
+  TEST_ASSERT_EQUAL(Alert::None, track(t, s, 16999));
+  TEST_ASSERT_EQUAL(Alert::Approval, track(t, s, 17000));
+  TEST_ASSERT_EQUAL(Alert::None, track(t, s, 20000));
+  s.apply(ev("a", EventType::ApprovalResolved), 21000);
+  TEST_ASSERT_EQUAL(Alert::None, track(t, s, 40000));          // answered: stops
+}
+
+static void test_alert_names() {
+  TEST_ASSERT_EQUAL(Alert::Approval, parseAlert("approval"));
+  TEST_ASSERT_EQUAL(Alert::None, parseAlert("bogus"));
+  TEST_ASSERT_EQUAL_STRING("done", alertName(Alert::Done));
+}
+
+static void test_quiet_hours() {
+  TEST_ASSERT_FALSE(inQuietHours(-1, 420, 100));
+  TEST_ASSERT_FALSE(inQuietHours(600, 600, 600));
+  TEST_ASSERT_TRUE(inQuietHours(540, 1020, 600));   // 09:00-17:00
+  TEST_ASSERT_FALSE(inQuietHours(540, 1020, 1020));
+  TEST_ASSERT_TRUE(inQuietHours(1320, 420, 1400));  // 22:00-07:00 wraps
+  TEST_ASSERT_TRUE(inQuietHours(1320, 420, 0));
+  TEST_ASSERT_FALSE(inQuietHours(1320, 420, 420));
+  TEST_ASSERT_FALSE(inQuietHours(1320, 420, 720));
+}
+
+static void test_screen_power() {
+  TEST_ASSERT_EQUAL(Screen::Bright, screenFor(29999, 300));
+  TEST_ASSERT_EQUAL(Screen::Dim, screenFor(30000, 300));
+  TEST_ASSERT_EQUAL(Screen::Off, screenFor(300000, 300));
+  TEST_ASSERT_EQUAL(Screen::Dim, screenFor(999999, 0));      // 0 = never off
+  TEST_ASSERT_EQUAL(Screen::Bright, screenFor(19999, 20));   // timeout shorter than dim: never dims
+  TEST_ASSERT_EQUAL(Screen::Off, screenFor(20000, 20));
+  TEST_ASSERT_EQUAL_UINT8(4, dimLevel(12));
+  TEST_ASSERT_EQUAL_UINT8(5, dimLevel(16));
+  TEST_ASSERT_EQUAL_UINT8(1, dimLevel(1));
+}
+
+static void put32(uint8_t* p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
+static void put16(uint8_t* p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
+
+static void test_parse_wav() {
+  uint8_t b[64] = {};
+  memcpy(b, "RIFF", 4); put32(b + 4, 56); memcpy(b + 8, "WAVE", 4);
+  memcpy(b + 12, "LIST", 4); put32(b + 16, 2);                 // extra chunk to skip
+  memcpy(b + 22, "fmt ", 4); put32(b + 26, 16);
+  put16(b + 30, 1); put16(b + 32, 1); put32(b + 34, 16000); put32(b + 38, 32000); put16(b + 42, 2); put16(b + 44, 16);
+  memcpy(b + 46, "data", 4); put32(b + 50, 10);
+  WavInfo w;
+  TEST_ASSERT_TRUE(parseWav(b, 60, &w));
+  TEST_ASSERT_EQUAL_UINT32(16000, w.sampleRate);
+  TEST_ASSERT_EQUAL_UINT16(1, w.channels);
+  TEST_ASSERT_EQUAL_UINT16(16, w.bitsPerSample);
+  TEST_ASSERT_EQUAL(54, w.dataOffset);
+  TEST_ASSERT_EQUAL(6, w.dataBytes);                           // truncated to buffer
+  put16(b + 30, 3);                                            // float: rejected
+  TEST_ASSERT_FALSE(parseWav(b, 60, &w));
+  TEST_ASSERT_FALSE(parseWav((const uint8_t*)"RIFX....WAVE", 12, &w));
+}
+
 int main() {
   UNITY_BEGIN();
+  RUN_TEST(test_alert_on_state_entry);
+  RUN_TEST(test_alert_priority);
+  RUN_TEST(test_approval_repeats_every_15s);
+  RUN_TEST(test_alert_names);
+  RUN_TEST(test_quiet_hours);
+  RUN_TEST(test_screen_power);
+  RUN_TEST(test_parse_wav);
   RUN_TEST(test_format_duration);
   RUN_TEST(test_short_id);
   RUN_TEST(test_card_detail_and_elapsed);

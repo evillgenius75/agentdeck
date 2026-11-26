@@ -7,7 +7,9 @@
 #include <time.h>
 
 #include "../api/server.h"
+#include "../app/alerts.h"
 #include "../app/state.h"
+#include "../core/alerts.h"
 #include "../audio/audio.h"
 #include "../board/board.h"
 #include "../core/format.h"
@@ -31,6 +33,9 @@ static constexpr int kTicksHoriz = 3;    // edges for back/open (less twitchy)
 static constexpr uint32_t kTrackballIdleMs = 400;
 static constexpr uint32_t kMuteMs = 60u * 60u * 1000u;  // FR-7.2: 1 hour
 static constexpr uint32_t kToastMs = 3000;
+static constexpr uint32_t kFlashMs = 10000;      // border flash length per alert
+static constexpr uint32_t kFlashPeriodMs = 250;  // on/off half-period
+static constexpr uint8_t kFullBrightness = 16;   // FR-5.3
 
 // ---- snapshot of the store (copied under the mutex) -----------------------
 static Session s_snap[core::kMaxSessions];
@@ -45,8 +50,11 @@ static char s_selId[core::kIdLen];
 static char s_detailId[core::kIdLen];
 static const char* s_cfgSource = "";
 
-static bool s_screenOn = true;
+static core::Screen s_screen = core::Screen::Bright;
+static bool s_boost = false;  // alert woke us: full brightness until we dim
 static uint32_t s_lastActivity = 0;
+static core::AlertTracker s_tracker;
+static uint32_t s_flashUntil = 0;
 static int s_vAccum = 0, s_hAccum = 0;
 static uint32_t s_lastTrackball = 0;
 static uint32_t s_formatArmedMs = 0;
@@ -64,6 +72,7 @@ static lv_obj_t *s_idleClock, *s_idleDate, *s_idleNet, *s_idleHint;
 static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
 static lv_obj_t* s_sBody;
 static lv_obj_t* s_toast;
+static lv_obj_t* s_flash;
 
 // ---- helpers ---------------------------------------------------------------
 static lv_obj_t* label(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
@@ -227,6 +236,16 @@ static void buildSettings(lv_obj_t* scr) {
   lv_label_set_text(foot, "Editable settings arrive in M5. Left or Backspace: back.");
 }
 
+static void buildFlash() {
+  s_flash = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(s_flash);
+  lv_obj_set_size(s_flash, kW, kH);
+  lv_obj_set_style_border_width(s_flash, 6, 0);
+  lv_obj_set_style_border_opa(s_flash, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(s_flash, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_flag(s_flash, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void buildToast() {
   s_toast = label(lv_layer_top(), &lv_font_montserrat_14, theme::kText);
   lv_obj_set_style_bg_color(s_toast, lv_color_hex(0x30363D), 0);
@@ -281,7 +300,10 @@ static void renderBar(uint32_t now) {
   else buf[0] = 0;
   setText(s_barAttn, buf);
 
-  setText(s_barMute, app::muted() ? LV_SYMBOL_MUTE : "");
+  // Amber: muted with M. Grey: quiet hours (sound off, flashes still shown).
+  bool quiet = alerts::inQuietHours();
+  lv_obj_set_style_text_color(s_barMute, lv_color_hex(app::muted() ? theme::kAmber : theme::kMuted), 0);
+  setText(s_barMute, app::muted() || quiet ? LV_SYMBOL_MUTE : "");
 
   bool up = wifi_manager::state() == wifi_manager::State::Connected;
   int bars = up ? wifi_manager::bars() : 0;
@@ -533,11 +555,38 @@ static void homeKey(int k, uint32_t now) {
   s_pending = true;
 }
 
+static void power(uint32_t now);
+
 static void wake(uint32_t now) {
   s_lastActivity = now;
-  if (s_screenOn) return;
-  s_screenOn = true;
-  board::setBacklight(app::config().brightness);
+  power(now);
+}
+
+static void stopFlash() {
+  s_flashUntil = 0;
+  show(s_flash, false);
+}
+
+static void raiseAlert(core::Alert a, uint32_t now) {
+  bool sound = alerts::play(a);
+  Serial.printf("[alert] %s%s\n", core::alertName(a), sound ? "" : " (silent)");
+  s_boost = true;  // FR-5.3: wake at full brightness
+  wake(now);
+  if (a == core::Alert::Waiting || a == core::Alert::Approval) {  // FR-5.2
+    uint32_t col = a == core::Alert::Approval ? theme::kRed : theme::kAmber;
+    lv_obj_set_style_border_color(s_flash, lv_color_hex(col), 0);
+    s_flashUntil = now + kFlashMs;
+    if (!s_flashUntil) s_flashUntil = 1;
+  }
+}
+
+static void renderFlash(uint32_t now) {
+  if (!s_flashUntil) return;
+  if ((int32_t)(now - s_flashUntil) >= 0) {
+    stopFlash();
+    return;
+  }
+  show(s_flash, ((s_flashUntil - now) / kFlashPeriodMs) % 2 == 0);
 }
 
 static void handleInput(uint32_t now) {
@@ -546,13 +595,16 @@ static void handleInput(uint32_t now) {
   bool moved = tb.up || tb.down || tb.left || tb.right;
   if (k <= 0 && !moved && !tb.pressed) return;
 
+  stopFlash();  // any input acknowledges the flash
   // FR-7.3: the input that wakes the screen does nothing else.
-  if (!s_screenOn) {
+  if (s_screen == core::Screen::Off) {
+    s_boost = false;
     wake(now);
     s_vAccum = s_hAccum = 0;
     return;
   }
   s_lastActivity = now;
+  if (s_screen == core::Screen::Dim) power(now);
 
   if (moved) {
     if (now - s_lastTrackball > kTrackballIdleMs) s_vAccum = s_hAccum = 0;
@@ -584,12 +636,17 @@ static void handleInput(uint32_t now) {
   if (s_view == View::Detail) renderDetail(now);
 }
 
+// NFR-10: bright, dim to 30% after 30 s idle, off at the screen timeout.
 static void power(uint32_t now) {
-  uint32_t timeout = app::config().screenTimeoutS;
-  if (s_screenOn && timeout && now - s_lastActivity > timeout * 1000u) {
-    s_screenOn = false;
-    board::setBacklight(0);
-  }
+  auto& cfg = app::config();
+  core::Screen want = core::screenFor(now - s_lastActivity, cfg.screenTimeoutS);
+  if (want != core::Screen::Bright) s_boost = false;
+  uint8_t level = want == core::Screen::Off   ? 0
+                  : want == core::Screen::Dim ? core::dimLevel(cfg.brightness)
+                  : s_boost                   ? kFullBrightness
+                                              : cfg.brightness;
+  if (level != board::backlight()) board::setBacklight(level);
+  s_screen = want;
 }
 
 // ---- public ----------------------------------------------------------------
@@ -599,6 +656,8 @@ void toast(const char* text) {
   lv_obj_move_foreground(s_toast);
   s_toastUntil = millis() + kToastMs;
 }
+
+void previewAlert(core::Alert a) { raiseAlert(a, millis()); }
 
 void begin(TDeckDisplay& tft, const char* configSource) {
   s_cfgSource = configSource;
@@ -615,6 +674,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   buildIdle(scr);
   buildDetail(scr);
   buildSettings(scr);
+  buildFlash();
   buildToast();
   setView(View::Home);
   s_lastActivity = millis();
@@ -634,13 +694,15 @@ void loop() {
   }
   if (s_pending || sec) {
     s_pending = false;
-    size_t prevAttention = s_attention;
     refreshSnapshot();
-    // Until M3 adds alerts, wake the screen when something new needs attention.
-    if (s_attention > prevAttention) wake(now);
+    const Session* ptrs[core::kMaxSessions];
+    for (size_t i = 0; i < s_n; i++) ptrs[i] = &s_snap[i];
+    core::Alert a = s_tracker.update(ptrs, s_n, now);
+    if (a != core::Alert::None) raiseAlert(a, now);
     render(now);
   }
   power(now);
+  renderFlash(now);
   if (s_toastUntil && (int32_t)(now - s_toastUntil) >= 0) {
     s_toastUntil = 0;
     show(s_toast, false);

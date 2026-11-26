@@ -1,9 +1,10 @@
-// AgentDeck M2: session store + LVGL UI.
+// AgentDeck M3: session UI with alerts and screen power.
 // Arduino's loop task (core 1) is the UI task and the only LVGL caller; the
 // HTTP server runs on core 0 (PRD threading rules).
 #include <Arduino.h>
 
 #include "api/server.h"
+#include "app/alerts.h"
 #include "app/console.h"
 #include "app/state.h"
 #include "audio/audio.h"
@@ -38,6 +39,7 @@ void setup() {
   input::begin();
   board::sleepRadioAndGps();
   audio::begin();
+  alerts::begin();
 
   ui::begin(tft, config_store::sourceName(src));
   board::setBacklight(app::config().brightness);

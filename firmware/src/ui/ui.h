@@ -2,6 +2,7 @@
 // the UI task (the Arduino loop task, core 1), the only LVGL caller.
 #pragma once
 #include "../board/display.h"
+#include "../core/alerts.h"
 
 namespace ui {
 
@@ -13,5 +14,8 @@ void loop();
 
 // Short banner at the bottom of the screen, auto-dismissed after 3 s.
 void toast(const char* text);
+
+// Raise an alert as if a session had entered that state (serial "alert" cmd).
+void previewAlert(core::Alert a);
 
 }  // namespace ui
