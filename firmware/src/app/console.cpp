@@ -90,6 +90,14 @@ static void handle(const String& raw) {
     } else {
       out["error"] = "kind must be waiting, approval, done or error";
     }
+  } else if (strcmp(cmd, "hang") == 0) {
+    // Test hook (M6, NFR-6): stop the loop so the watchdog resets the device.
+    // Serial only (physical access); not on the HTTP API.
+    out["ok"] = true;
+    reply(out);
+    Serial.flush();
+    for (;;) {
+    }
   } else if (strcmp(cmd, "chat") == 0) {
     // Test hook (M5e): {"cmd":"chat","message":"..."} sends through the normal
     // chat path; the reply shows on the chat screen. Used for memory checks.

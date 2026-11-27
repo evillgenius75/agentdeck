@@ -9,10 +9,12 @@
 #include "../api/server.h"
 #include "../app/alerts.h"
 #include "../app/approvals.h"
+#include "../app/ota.h"
 #include "../app/state.h"
 #include "../core/alerts.h"
 #include "../audio/audio.h"
 #include "../board/board.h"
+#include "../board/watchdog.h"
 #include "../core/format.h"
 #include "../input/input.h"
 #include "../input/touch.h"
@@ -91,6 +93,12 @@ static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
 static lv_obj_t* s_toast;
 static lv_obj_t* s_flash;
 static lv_obj_t *s_mAllow, *s_mAllowFill, *s_mDeny;
+// M6 firmware-update prompt (below the approval modal: approvals win).
+static lv_obj_t *s_oModal, *s_oBody, *s_oFoot, *s_oFill;
+static core::HoldToApprove s_oHold;
+static bool s_oShown = false;
+static uint32_t s_oShownMs = 0;
+static void otaDecide(bool install, core::DecidedVia via);
 static lv_obj_t *s_modal, *s_mHead, *s_mTime, *s_mProject, *s_mBody, *s_mSummary, *s_mDetail, *s_mFoot;
 
 // ---- helpers ---------------------------------------------------------------
@@ -209,6 +217,68 @@ static void buildDetail(lv_obj_t* scr) {
   s_dMeta = wrapLabel(s_detail, &lv_font_montserrat_12, theme::kMuted);
   s_dMsg = wrapLabel(s_detail, &lv_font_montserrat_14, theme::kText);
   s_dTools = wrapLabel(s_detail, &lv_font_montserrat_12, theme::kMuted);
+}
+
+// Install firmware? Y / 1 s hold installs; N / tap Cancel / 2 min discards.
+static void buildOtaModal(lv_obj_t* scr) {
+  s_oModal = panel(scr);
+  lv_obj_set_style_bg_color(s_oModal, lv_color_hex(theme::kBg), 0);
+  lv_obj_set_style_bg_opa(s_oModal, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(s_oModal, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t* head = lv_obj_create(s_oModal);
+  lv_obj_remove_style_all(head);
+  lv_obj_set_size(head, kW, 26);
+  lv_obj_set_style_bg_color(head, lv_color_hex(theme::kBlue), 0);
+  lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
+  lv_obj_t* ht = label(head, &lv_font_montserrat_16, 0xFFFFFF);
+  lv_label_set_text(ht, LV_SYMBOL_DOWNLOAD " Firmware update");
+  lv_obj_align(ht, LV_ALIGN_LEFT_MID, 8, 0);
+  s_oBody = wrapLabel(s_oModal, &lv_font_montserrat_16, theme::kText);
+  lv_obj_set_pos(s_oBody, 10, 40);
+  lv_obj_set_width(s_oBody, kW - 20);
+
+  s_oFoot = lv_obj_create(s_oModal);
+  lv_obj_remove_style_all(s_oFoot);
+  lv_obj_set_size(s_oFoot, kW, 34);
+  lv_obj_align(s_oFoot, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_bg_color(s_oFoot, lv_color_hex(theme::kCard), 0);
+  lv_obj_set_style_bg_opa(s_oFoot, LV_OPA_COVER, 0);
+  lv_obj_t* inst = lv_obj_create(s_oFoot);
+  lv_obj_remove_style_all(inst);
+  lv_obj_set_size(inst, kW / 2 - 6, 30);
+  lv_obj_align(inst, LV_ALIGN_LEFT_MID, 4, 0);
+  lv_obj_set_style_radius(inst, 6, 0);
+  lv_obj_set_style_border_color(inst, lv_color_hex(theme::kGreen), 0);
+  lv_obj_set_style_border_width(inst, 1, 0);
+  lv_obj_set_style_clip_corner(inst, true, 0);
+  lv_obj_remove_flag(inst, LV_OBJ_FLAG_SCROLLABLE);
+  s_oFill = lv_obj_create(inst);
+  lv_obj_remove_style_all(s_oFill);
+  lv_obj_set_size(s_oFill, 0, lv_pct(100));
+  lv_obj_set_style_bg_color(s_oFill, lv_color_hex(theme::kGreen), 0);
+  lv_obj_set_style_bg_opa(s_oFill, LV_OPA_50, 0);
+  lv_obj_remove_flag(s_oFill, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_t* il = label(inst, &lv_font_montserrat_14, theme::kGreen);
+  lv_label_set_text(il, "Y  /  hold: install");
+  lv_obj_center(il);
+  lv_obj_add_event_cb(inst, [](lv_event_t*) { s_oHold.press(millis()); }, LV_EVENT_PRESSED, nullptr);
+  lv_obj_add_event_cb(inst, [](lv_event_t*) { s_oHold.release(); }, LV_EVENT_RELEASED, nullptr);
+  lv_obj_add_event_cb(inst, [](lv_event_t*) { s_oHold.release(); }, LV_EVENT_PRESS_LOST, nullptr);
+  lv_obj_t* cancel = lv_obj_create(s_oFoot);
+  lv_obj_remove_style_all(cancel);
+  lv_obj_set_size(cancel, kW / 2 - 6, 30);
+  lv_obj_align(cancel, LV_ALIGN_RIGHT_MID, -4, 0);
+  lv_obj_set_style_radius(cancel, 6, 0);
+  lv_obj_set_style_border_color(cancel, lv_color_hex(theme::kRed), 0);
+  lv_obj_set_style_border_width(cancel, 1, 0);
+  lv_obj_remove_flag(cancel, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t* cl = label(cancel, &lv_font_montserrat_14, theme::kRed);
+  lv_label_set_text(cl, "N  /  tap: cancel");
+  lv_obj_center(cl);
+  onTap(cancel, [](int) {
+    if ((int32_t)(millis() - s_oShownMs) >= (int32_t)core::kKeyGuardMs) otaDecide(false, core::DecidedVia::Touch);
+  });
+  lv_obj_add_flag(s_oModal, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void buildModal(lv_obj_t* scr) {
@@ -591,7 +661,9 @@ static void formatKey(uint32_t now) {
     s_formatArmedMs = 0;
     toast("Formatting SD card...");
     lv_refr_now(nullptr);
+    watchdog::pause();  // formatting a large card blocks for minutes
     sdcard::formatFat32();
+    watchdog::resume();
     config_store::save(app::config());
     bool ok = sdcard::status() == sdcard::Status::Ok;
     audio::tone(ok ? 1320 : 300, 200);
@@ -710,6 +782,63 @@ static void decideFront(bool allow, core::DecidedVia via, uint32_t now) {
   s_pending = true;
 }
 
+static void otaDecide(bool install, core::DecidedVia via) {
+  s_oHold.release();
+  if (install) {
+    if (ota::confirm(via)) {
+      lv_label_set_text(s_oBody, LV_SYMBOL_REFRESH " Installing... the device restarts in a moment.");
+      show(s_oFoot, false);
+    } else {
+      toast("That update is no longer available");
+    }
+  } else {
+    ota::decline(via);
+    toast("Firmware update cancelled");
+  }
+}
+
+// Every loop: show/hide the firmware prompt and advance a hold on Install.
+static void refreshOta(uint32_t now) {
+  bool want = ota::waiting() && !s_apprActive;
+  if (want && !s_oShown) {
+    char version[core::kOtaVersionLen], buf[200];
+    size_t bytes = 0;
+    ota::info(version, sizeof(version), &bytes, nullptr, 0);
+    snprintf(buf, sizeof(buf), "Install firmware %s (%.1f MB)?\n\nNow running %s. If the new version fails to start, the device goes back to this one.",
+             version, bytes / 1048576.0, AGENTDECK_VERSION);
+    lv_label_set_text(s_oBody, buf);
+    show(s_oFoot, true);
+    s_oShown = true;
+    s_oShownMs = now;
+    s_oHold.reset(now);
+    show(s_oModal, true);
+    s_boost = true;
+    wake(now);
+    audio::tone(880, 120, 50);
+  } else if (!want && s_oShown && ota::state() != core::OtaState::Installing) {
+    s_oShown = false;
+    s_oHold.release();
+    show(s_oModal, false);
+  }
+  if (s_oShown) {
+    lv_obj_set_width(s_oFill, lv_pct(s_oHold.progressPercent(now)));
+    if (s_oHold.tick(now)) otaDecide(true, core::DecidedVia::Touch);
+  }
+  static bool toldRollback = false, toldInstalled = false;  // once per boot
+  if (!toldRollback && ota::rolledBackFrom()[0] && now > 3000) {
+    toldRollback = true;
+    char buf[96];
+    snprintf(buf, sizeof(buf), LV_SYMBOL_WARNING " Update to %s failed; back on %s", ota::rolledBackFrom(), AGENTDECK_VERSION);
+    toast(buf);
+  }
+  if (!toldInstalled && ota::justInstalled()[0]) {
+    toldInstalled = true;
+    char buf[64];
+    snprintf(buf, sizeof(buf), LV_SYMBOL_OK " Firmware %s installed", ota::justInstalled());
+    toast(buf);
+  }
+}
+
 // Every loop: advance a touch hold on Allow and draw its progress.
 static void tickHold(uint32_t now) {
   if (!s_apprActive) return;
@@ -765,6 +894,12 @@ static void handleInput(uint32_t now) {
   if (s_screen == core::Screen::Dim) power(now);
   if (s_apprActive) {
     modalInput(k, tb, now);
+    return;
+  }
+  if (s_oShown) {  // firmware prompt: only Y / N, after the 500 ms guard
+    int c = tolower(k);
+    if ((c == 'y' || c == 'n') && (int32_t)(now - s_oShownMs) >= (int32_t)core::kKeyGuardMs)
+      otaDecide(c == 'y', core::DecidedVia::Key);
     return;
   }
 
@@ -890,6 +1025,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   wizard::build(scr);
   chat::build(scr);
   textentry::build(scr);
+  buildOtaModal(scr);  // under the approval modal
   buildModal(scr);
   buildFlash();
   buildToast();
@@ -929,6 +1065,7 @@ void loop() {
     refreshApproval(now);
   }
   tickHold(now);
+  refreshOta(now);
   wizard::render(now);
   settings::render(now);
   chat::poll(now);

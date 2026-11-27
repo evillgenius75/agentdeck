@@ -8,6 +8,7 @@
 
 #include "../board/pins.h"
 #include "../core/adpcm.h"
+#include "../board/watchdog.h"
 #include "../storage/logger.h"
 
 namespace audio::mic {
@@ -178,6 +179,7 @@ bool testLevels(uint32_t ms, uint16_t& left, uint16_t& right) {
   uint32_t until = millis() + ms;
   bool first = true;
   while ((int32_t)(millis() - until) < 0) {
+    watchdog::feed();  // runs on the loop task for up to 10 s
     size_t got = s_i2s.readBytes((char*)frame, sizeof(frame)) / 4;
     if (first) {  // skip the first frame while the ADC settles
       first = false;

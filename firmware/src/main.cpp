@@ -20,6 +20,8 @@
 #include "storage/sdcard.h"
 #include "storage/chatlog.h"
 #include "board/tls_alloc.h"
+#include "board/watchdog.h"
+#include "app/ota.h"
 #include "ui/ui.h"
 
 static TDeckDisplay tft;
@@ -40,6 +42,7 @@ void setup() {
   auto sd = sdcard::mount();
   logger::begin();
   chatlog::begin();
+  ota::begin();
   logger::printf("[boot] AgentDeck %s, SD: %s", AGENTDECK_VERSION, sdcard::statusText(sd));
   auto src = config_store::load(app::config());
   logger::printf("[boot] config from %s, hostname %s, %u network(s)\n", config_store::sourceName(src),
@@ -58,10 +61,19 @@ void setup() {
   wifi_manager::begin();
   relay::begin();
   api::begin();
-  logger::printf("[boot] ready in %lu ms, heap %u\n", millis() - t0, (unsigned)ESP.getFreeHeap());
+  logger::printf("[boot] ready in %lu ms, heap %u, last reset: %s\n", millis() - t0, (unsigned)ESP.getFreeHeap(),
+                 watchdog::resetReason());
+  watchdog::begin();  // NFR-6: from here on the loop must keep running
 }
 
 void loop() {
+  watchdog::feed();
+#ifdef AGENTDECK_SELFTEST_FAIL
+  // Rollback test image only (env tdeck-badimage): crash before it can be
+  // confirmed healthy, so the bootloader must return to the previous image.
+  if (millis() > 10000) abort();
+#endif
+  ota::loop(millis());
   wifi_manager::loop();
   console::loop();
   api::loop();  // answer finished approval long-polls

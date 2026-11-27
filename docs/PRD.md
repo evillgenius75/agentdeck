@@ -226,7 +226,7 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 
 ### FR-9 Firmware update (P2)
 
-- FR-9.1 Should accept a firmware upload over HTTP at `POST /api/v1/ota` (token required), with dual-partition rollback if the new image fails to boot.
+- FR-9.1 Should accept a firmware upload over HTTP at `POST /api/v1/ota` (token required, with an MD5 of the image), written to the inactive partition. It is installed only after confirmation on the device (Y, or a 1 s hold on Install; N, a tap on Cancel or 2 minutes without an answer discards it), because new firmware could change the approval rules. Approvals take priority over the prompt. The new image is kept only after it has run for 30 s with Wi-Fi (or 90 s); if it crashes, hangs or restarts first, the bootloader rolls back to the previous image and the device says so.
 
 ### FR-10 Chat (added in M5b)
 

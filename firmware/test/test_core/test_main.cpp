@@ -8,6 +8,7 @@
 #include "core/vad.h"
 #include "core/adpcm.h"
 #include "core/chatindex.h"
+#include "core/ota.h"
 #include <math.h>
 #include <vector>
 #include "core/config.h"
@@ -867,6 +868,52 @@ static void test_chat_index_lines() {
   TEST_ASSERT_FALSE(parseChatLine("{\"k\":\"z\",\"s\":\"x\"}", k, text, buf, sizeof(buf)));
 }
 
+static void test_ota_flow_confirm_and_decline() {
+  OtaFlow f;
+  TEST_ASSERT_TRUE(f.begin(1700000, "1.0.1"));
+  TEST_ASSERT_FALSE(f.begin(10, "x"));                       // one at a time
+  TEST_ASSERT_FALSE(f.confirm(0));                           // nothing to confirm while receiving
+  f.uploaded(true, nullptr, 1000);
+  TEST_ASSERT_EQUAL(OtaState::Awaiting, f.state());
+  TEST_ASSERT_FALSE(f.begin(10, "x"));                       // waiting for you: no new upload
+  TEST_ASSERT_TRUE(f.confirm(5000));
+  TEST_ASSERT_EQUAL(OtaState::Installing, f.state());
+  TEST_ASSERT_EQUAL_STRING("installing", otaStateName(f.state()));
+
+  OtaFlow g;
+  g.begin(1, "1.0.2");
+  g.uploaded(true, nullptr, 0);
+  g.decline();
+  TEST_ASSERT_EQUAL(OtaState::Declined, g.state());
+  TEST_ASSERT_FALSE(g.confirm(10));                          // declined stays declined
+  TEST_ASSERT_TRUE(g.begin(1, "1.0.3"));                     // a new upload may start
+}
+
+static void test_ota_flow_timeout_and_failure() {
+  OtaFlow f;
+  f.begin(1, "1.0.1");
+  f.uploaded(true, nullptr, 1000);
+  f.tick(1000 + kOtaConfirmMs - 1);
+  TEST_ASSERT_TRUE(f.waiting());
+  TEST_ASSERT_FALSE(f.confirm(1000 + kOtaConfirmMs));        // too late even before tick runs
+  f.tick(1000 + kOtaConfirmMs);
+  TEST_ASSERT_EQUAL(OtaState::Declined, f.state());
+  OtaFlow g;
+  g.begin(1, "");
+  TEST_ASSERT_EQUAL_STRING("unknown", g.version());
+  g.uploaded(false, "MD5 mismatch", 0);
+  TEST_ASSERT_EQUAL(OtaState::Failed, g.state());
+  TEST_ASSERT_EQUAL_STRING("MD5 mismatch", g.reason());
+  TEST_ASSERT_FALSE(g.confirm(1));
+}
+
+static void test_ota_healthy_rule() {
+  TEST_ASSERT_FALSE(otaHealthy(29999, true));
+  TEST_ASSERT_TRUE(otaHealthy(30000, true));
+  TEST_ASSERT_FALSE(otaHealthy(89999, false));
+  TEST_ASSERT_TRUE(otaHealthy(90000, false));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -928,5 +975,8 @@ int main() {
   RUN_TEST(test_adpcm_buffer_full);
   RUN_TEST(test_chat_index_touch_and_evict);
   RUN_TEST(test_chat_index_lines);
+  RUN_TEST(test_ota_flow_confirm_and_decline);
+  RUN_TEST(test_ota_flow_timeout_and_failure);
+  RUN_TEST(test_ota_healthy_rule);
   return UNITY_END();
 }

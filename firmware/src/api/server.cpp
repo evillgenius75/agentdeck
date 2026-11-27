@@ -6,8 +6,10 @@
 #include <WiFi.h>
 
 #include "../app/approvals.h"
+#include "../app/ota.h"
 #include "../app/state.h"
 #include "../board/board.h"
+#include "../board/watchdog.h"
 #include "../core/api.h"
 #include "../storage/sdcard.h"
 
@@ -68,23 +70,27 @@ static void sendError(AsyncWebServerRequest* req, int code, const char* msg) {
   sendJson(req, code, d);
 }
 
-// Checks the bearer token, applying the per-IP rate limit (NFR-7). Sends the
-// error response and returns false if the request must stop here.
-static bool authorize(AsyncWebServerRequest* req) {
+// Checks the bearer token with the per-IP rate limit (NFR-7) without
+// responding: 0 = ok, else the status to send (429 or 401).
+static int checkAuth(AsyncWebServerRequest* req) {
   uint32_t ip = remoteIp(req);
   uint32_t now = millis();
-  if (s_limiter.blocked(ip, now)) {
-    sendEmpty(req, 429);
-    return false;
-  }
+  if (s_limiter.blocked(ip, now)) return 429;
   const AsyncWebHeader* h = req->getHeader("Authorization");
   if (!core::bearerMatches(h ? h->value().c_str() : nullptr, app::config().token)) {
     s_limiter.recordFailure(ip, now);
     s_authFailures++;
-    sendEmpty(req, 401);  // FR-2.1: empty body
-    return false;
+    return 401;
   }
-  return true;
+  return 0;
+}
+
+// Like checkAuth, but sends the error (401 has an empty body, FR-2.1) and
+// returns false if the request must stop here.
+static bool authorize(AsyncWebServerRequest* req) {
+  int code = checkAuth(req);
+  if (code) sendEmpty(req, code);
+  return code == 0;
 }
 
 // Returns the collected body, or sends 413/400 and returns null.
@@ -360,6 +366,77 @@ void loop() {
   }
 }
 
+// ---- firmware update (M6, FR-9.1) --------------------------------------------
+// POST /api/v1/ota, body = firmware.bin, headers X-Firmware-Version and
+// X-Firmware-MD5. Streams into the spare partition; installing needs a
+// confirmation on the device. Per-request state lives in _tempObject.
+struct OtaReq {
+  int code;  // 202 while accepted, else the error status
+  char err[80];
+};
+
+static void otaBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+  OtaReq* r = (OtaReq*)req->_tempObject;
+  if (index == 0) {
+    r = (OtaReq*)calloc(1, sizeof(OtaReq));
+    req->_tempObject = r;
+    if (!r) return;
+    if (int a = checkAuth(req)) {
+      r->code = a;
+      return;
+    }
+    const AsyncWebHeader* v = req->getHeader("X-Firmware-Version");
+    const AsyncWebHeader* m = req->getHeader("X-Firmware-MD5");
+    if (!ota::uploadStart(total, v ? v->value().c_str() : "", m ? m->value().c_str() : nullptr, r->err,
+                          sizeof(r->err))) {
+      r->code = ota::state() == core::OtaState::Receiving || ota::state() == core::OtaState::Awaiting ? 409 : 400;
+      return;
+    }
+    r->code = 202;
+    req->onDisconnect([] { ota::uploadAbort("connection lost"); });  // no-op once finished
+  }
+  if (!r || r->code != 202) return;
+  if (!ota::uploadChunk(data, len)) {
+    r->code = 500;
+    snprintf(r->err, sizeof(r->err), "flash write failed");
+    ota::uploadAbort("flash write failed");
+    return;
+  }
+  if (index + len == total) ota::uploadFinish();
+}
+
+static void sendOtaState(AsyncWebServerRequest* req, int code) {
+  JsonDocument d;
+  char version[core::kOtaVersionLen], reason[core::kOtaReasonLen];
+  size_t bytes = 0;
+  ota::info(version, sizeof(version), &bytes, reason, sizeof(reason));
+  d["state"] = core::otaStateName(ota::state());
+  d["version"] = version;
+  d["bytes"] = bytes;
+  if (reason[0]) d["reason"] = reason;
+  d["running"] = AGENTDECK_VERSION;
+  sendJson(req, code, d);
+}
+
+static void handleOtaPost(AsyncWebServerRequest* req) {
+  s_requests++;
+  OtaReq* r = (OtaReq*)req->_tempObject;
+  if (!r) {  // no body reached us (e.g. sent as a form): still check the token first
+    if (!authorize(req)) return;
+    return sendError(req, 400, "empty body (send the image as application/octet-stream)");
+  }
+  if (r->code == 401 || r->code == 429) return sendEmpty(req, r->code);
+  if (r->code != 202) return sendError(req, r->code, r->err);
+  if (ota::state() == core::OtaState::Awaiting) return sendOtaState(req, 202);
+  sendOtaState(req, 400);  // received but rejected (MD5, invalid image, incomplete)
+}
+
+static void handleOtaGet(AsyncWebServerRequest* req) {
+  s_requests++;
+  if (!authorize(req)) return;
+  sendOtaState(req, 200);
+}
+
 static void handleHealth(AsyncWebServerRequest* req) {
   s_requests++;
   JsonDocument d;
@@ -370,6 +447,10 @@ static void handleHealth(AsyncWebServerRequest* req) {
   d["min_free_heap"] = ESP.getMinFreeHeap();
   d["largest_free_block"] = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   d["free_psram"] = ESP.getFreePsram();
+  d["reset_reason"] = watchdog::resetReason();
+  d["boot_partition"] = ota::runningPartition();
+  d["ota_pending_verify"] = ota::pendingVerify();
+  if (ota::rolledBackFrom()[0]) d["ota_rolled_back_from"] = ota::rolledBackFrom();
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
   d["hostname"] = app::config().hostname;
@@ -390,6 +471,8 @@ void begin() {
   s_server.on("/api/v1/approvals", HTTP_GET, handleApprovalGet);
   s_server.on("/api/v1/approvals", HTTP_DELETE, handleApprovalDelete);
   s_server.on("/api/v1/health", HTTP_GET, handleHealth);
+  s_server.on("/api/v1/ota", HTTP_POST, handleOtaPost, nullptr, otaBody);
+  s_server.on("/api/v1/ota", HTTP_GET, handleOtaGet);
   s_server.on("/api/v1/events", HTTP_POST, handleEvents, nullptr, collectBody);
   // Registered on the collection path: the library also routes
   // /api/v1/sessions/<id> here, filtered by method.
