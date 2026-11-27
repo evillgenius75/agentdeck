@@ -23,15 +23,18 @@ bool busy();
 
 // Queue a message. Returns false if busy or not configured.
 bool send(const char* message);
-// M5d: upload a recording (16 kHz mono s16) for transcription. The buffer
-// must stay valid until a Transcript or Error event arrives. Returns false if
-// busy or not configured.
-bool transcribe(const int16_t* pcm, size_t samples);
+// M5d/M5e: upload a recording (IMA ADPCM blocks, 16 kHz mono, see
+// core/adpcm.h) for transcription. The buffer must stay valid until a
+// Transcript or Error event arrives. Returns false if busy or not configured.
+bool transcribe(const uint8_t* adpcm, size_t bytes);
 // Abort the reply in progress (the relay kills its claude process).
 void cancel();
 // Forget the conversation id: the next message starts a new conversation.
 void newConversation();
 bool hasConversation();
+// M5e chat history: read or restore the conversation the next message continues.
+void conversation(char* out, size_t cap);
+void setConversation(const char* id);
 
 // Next event from the client task, or false if none. Call freeEvent() after.
 bool poll(Event* out);

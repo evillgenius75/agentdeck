@@ -6,6 +6,10 @@
 #include "core/approvals.h"
 #include "core/chunked.h"
 #include "core/vad.h"
+#include "core/adpcm.h"
+#include "core/chatindex.h"
+#include <math.h>
+#include <vector>
 #include "core/config.h"
 #include <string>
 #include "core/format.h"
@@ -748,6 +752,121 @@ static void test_endpointer_no_speech_and_cap() {
   TEST_ASSERT_UINT32_WITHIN(20, Endpointer::kMaxMs, b.elapsedMs());
 }
 
+// Reference IMA ADPCM block decoder (same algorithm as the relay's).
+static std::vector<int16_t> adpcmDecode(const uint8_t* d, size_t bytes) {
+  std::vector<int16_t> out;
+  for (size_t b = 0; b + AdpcmEncoder::kBlockBytes <= bytes; b += AdpcmEncoder::kBlockBytes) {
+    const uint8_t* h = d + b;
+    int32_t pred = (int16_t)(h[0] | (h[1] << 8));
+    int idx = h[2];
+    out.push_back((int16_t)pred);
+    for (size_t k = 0; k < 504; k++) {
+      uint8_t nib = (k % 2 == 0) ? (h[4 + k / 2] & 0x0F) : (h[4 + k / 2] >> 4);
+      int32_t step = kAdpcmStep[idx];
+      int32_t delta = step >> 3;
+      if (nib & 4) delta += step;
+      if (nib & 2) delta += step >> 1;
+      if (nib & 1) delta += step >> 2;
+      pred += (nib & 8) ? -delta : delta;
+      if (pred > 32767) pred = 32767;
+      if (pred < -32768) pred = -32768;
+      idx += kAdpcmIndex[nib];
+      if (idx < 0) idx = 0;
+      if (idx > 88) idx = 88;
+      out.push_back((int16_t)pred);
+    }
+  }
+  return out;
+}
+
+static double snrDb(const int16_t* a, const int16_t* b, size_t n) {
+  double sig = 0, err = 0;
+  for (size_t i = 0; i < n; i++) {
+    sig += (double)a[i] * a[i];
+    err += (double)(a[i] - b[i]) * (a[i] - b[i]);
+  }
+  return 10 * log10(sig / (err + 1));
+}
+
+static void test_adpcm_round_trip() {
+  const size_t n = 16000;  // 1 s
+  std::vector<int16_t> pcm(n);
+  for (size_t i = 0; i < n; i++)  // speech-band tone mix
+    pcm[i] = (int16_t)(6000 * sin(2 * M_PI * 220 * i / 16000.0) + 3000 * sin(2 * M_PI * 1100 * i / 16000.0));
+  std::vector<uint8_t> buf(64 * 1024);
+  AdpcmEncoder e;
+  e.begin(buf.data(), buf.size());
+  for (size_t i = 0; i < n; i += 320) TEST_ASSERT_TRUE(e.add(&pcm[i], 320));
+  size_t bytes = e.finish();
+  size_t blocks = (n + 504) / 505;
+  TEST_ASSERT_EQUAL_UINT32(blocks * 256, bytes);           // 32 blocks, ~4:1
+  TEST_ASSERT_EQUAL_UINT32(n, e.samples());
+  auto dec = adpcmDecode(buf.data(), bytes);
+  TEST_ASSERT_EQUAL_UINT32(blocks * 505, dec.size());      // padded last block
+  TEST_ASSERT_EQUAL_INT16(pcm[0], dec[0]);                  // header sample is exact
+  TEST_ASSERT_EQUAL_INT16(pcm[505], dec[505]);
+  double snr = snrDb(pcm.data(), dec.data(), n);
+  TEST_ASSERT_TRUE_MESSAGE(snr > 20.0, "ADPCM SNR too low");
+}
+
+static void test_adpcm_buffer_full() {
+  std::vector<int16_t> pcm(2000, 1000);
+  uint8_t buf[600];  // room for 2 whole blocks (512 bytes); the rest is unused
+  AdpcmEncoder e;
+  e.begin(buf, sizeof(buf));
+  TEST_ASSERT_FALSE(e.add(pcm.data(), pcm.size()));  // only 1010 samples fit
+  TEST_ASSERT_EQUAL_UINT32(1010, e.samples());
+  TEST_ASSERT_EQUAL_UINT32(512, e.finish());
+}
+
+static void chatId(char* out, int n) { snprintf(out, 40, "%08x-0000-4000-8000-000000000000", n); }
+
+static void test_chat_index_touch_and_evict() {
+  ChatIndex ix;
+  char id[40], ev[40] = "";
+  for (int i = 0; i < (int)kChatKeep; i++) {
+    chatId(id, i);
+    TEST_ASSERT_FALSE(ix.touch(id, 1000 + i, "question", ev, sizeof(ev)));
+  }
+  TEST_ASSERT_EQUAL_UINT32(kChatKeep, ix.size());
+  chatId(id, 0);                                   // resuming the oldest moves it to newest
+  TEST_ASSERT_FALSE(ix.touch(id, 5000, "ignored", ev, sizeof(ev)));
+  TEST_ASSERT_EQUAL_STRING(id, ix.newest()->id);
+  TEST_ASSERT_EQUAL_STRING("question", ix.newest()->q);   // keeps its first question
+  chatId(id, 999);                                 // a 51st conversation evicts the oldest (now #1)
+  TEST_ASSERT_TRUE(ix.touch(id, 6000, "new one", ev, sizeof(ev)));
+  char want[40];
+  chatId(want, 1);
+  TEST_ASSERT_EQUAL_STRING(want, ev);
+  TEST_ASSERT_EQUAL_UINT32(kChatKeep, ix.size());
+  TEST_ASSERT_NULL(ix.find(want));
+  TEST_ASSERT_FALSE(ix.touch("../../etc/passwd", 1, "x", ev, sizeof(ev)));  // never a path
+}
+
+static void test_chat_index_lines() {
+  ChatIndex a, b;
+  char id[40], line[200];
+  chatId(id, 7);
+  a.touch(id, 1795800000, "what OS is this \"machine\"?", nullptr, 0);
+  TEST_ASSERT_TRUE(ChatIndex::formatLine(*a.newest(), line, sizeof(line)) > 0);
+  TEST_ASSERT_TRUE(b.parseLine(line));
+  TEST_ASSERT_EQUAL_STRING(id, b.newest()->id);
+  TEST_ASSERT_EQUAL_UINT32(1795800000, b.newest()->t);
+  TEST_ASSERT_EQUAL_STRING("what OS is this \"machine\"?", b.newest()->q);
+  TEST_ASSERT_FALSE(b.parseLine(line));            // duplicate id ignored
+  TEST_ASSERT_FALSE(b.parseLine("{nope"));
+  TEST_ASSERT_FALSE(b.parseLine("{\"id\":\"x\",\"t\":1}"));
+
+  ChatKind k;
+  const char* text;
+  char buf[64];
+  TEST_ASSERT_TRUE(formatChatLine(5, ChatKind::Assistant, "hi\nthere", line, sizeof(line)) > 0);
+  TEST_ASSERT_TRUE(parseChatLine(line, k, text, buf, sizeof(buf)));
+  TEST_ASSERT_EQUAL(ChatKind::Assistant, k);
+  TEST_ASSERT_EQUAL_STRING("hi\nthere", text);
+  TEST_ASSERT_FALSE(parseChatLine("{\"k\":\"z\",\"s\":\"x\"}", k, text, buf, sizeof(buf)));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -805,5 +924,9 @@ int main() {
   RUN_TEST(test_rms_level);
   RUN_TEST(test_endpointer_stops_after_silence);
   RUN_TEST(test_endpointer_no_speech_and_cap);
+  RUN_TEST(test_adpcm_round_trip);
+  RUN_TEST(test_adpcm_buffer_full);
+  RUN_TEST(test_chat_index_touch_and_evict);
+  RUN_TEST(test_chat_index_lines);
   return UNITY_END();
 }

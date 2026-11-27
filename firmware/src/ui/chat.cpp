@@ -6,7 +6,9 @@
 #include "../audio/audio.h"
 #include "../audio/mic.h"
 #include "../net/relay_client.h"
+#include "../storage/chatlog.h"
 #include "../storage/logger.h"
+#include <time.h>
 #include "ui.h"
 
 namespace ui::chat {
@@ -25,6 +27,16 @@ static lv_obj_t* s_current = nullptr;  // assistant label receiving text deltas
 static std::function<void()> s_onExit;
 static uint32_t s_userScrollMs = 0;
 static bool s_needScroll = false;
+
+// M5e chat history (FR-10.7).
+static String s_reply;        // assistant text so far, saved as one line
+static String s_pendingUser;  // question sent before the new conversation's id is known
+static bool s_restored = false;
+static lv_obj_t *s_hist, *s_histList, *s_histEmpty;
+static Row s_histRows[core::kChatKeep];
+static int s_histSel = 0;
+static void openHistory();
+static void pickHistory(int row);
 
 void build(lv_obj_t* scr) {
   s_root = panel(scr);
@@ -61,7 +73,7 @@ void build(lv_obj_t* scr) {
   lv_textarea_set_one_line(s_input, true);
   lv_textarea_set_max_length(s_input, 1000);
   lv_textarea_set_placeholder_text(s_input, "Ask the server...");
-  lv_obj_set_size(s_input, kW - 70, kInputH - 4);
+  lv_obj_set_size(s_input, kW - 104, kInputH - 4);
   lv_obj_align(s_input, LV_ALIGN_LEFT_MID, 3, 0);
   lv_obj_set_style_text_font(s_input, &lv_font_montserrat_14, 0);
   lv_obj_set_style_bg_color(s_input, lv_color_hex(theme::kCard), 0);
@@ -69,6 +81,22 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_border_width(s_input, 0, 0);
   lv_obj_set_style_pad_ver(s_input, 4, 0);
   lv_obj_add_state(s_input, LV_STATE_FOCUSED);
+
+  // History button (M5e): past conversations.
+  lv_obj_t* hb = lv_obj_create(bar);
+  lv_obj_remove_style_all(hb);
+  lv_obj_set_size(hb, 30, kInputH - 4);
+  lv_obj_align(hb, LV_ALIGN_RIGHT_MID, -68, 0);
+  lv_obj_set_style_radius(hb, 5, 0);
+  lv_obj_set_style_bg_color(hb, lv_color_hex(theme::kCard), 0);
+  lv_obj_set_style_bg_opa(hb, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(hb, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t* hi = label(hb, &lv_font_montserrat_16, theme::kMuted);
+  lv_label_set_text(hi, LV_SYMBOL_LIST);
+  lv_obj_center(hi);
+  onTap(hb, [](int) {
+    if (s_voice == Voice::None) openHistory();
+  });
 
   // Mic button (M5d): tap to start/stop a voice question.
   s_mic = lv_obj_create(bar);
@@ -92,6 +120,37 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_arc_color(s_spinner, lv_color_hex(0x30363D), LV_PART_MAIN);
   lv_obj_set_style_arc_color(s_spinner, lv_color_hex(theme::kBlue), LV_PART_INDICATOR);
   lv_obj_add_flag(s_spinner, LV_OBJ_FLAG_HIDDEN);
+
+  // History list (M5e): covers the chat area, newest first.
+  s_hist = lv_obj_create(s_root);
+  lv_obj_remove_style_all(s_hist);
+  lv_obj_set_size(s_hist, kW, kH - kBarH);
+  lv_obj_set_style_bg_color(s_hist, lv_color_hex(theme::kBg), 0);
+  lv_obj_set_style_bg_opa(s_hist, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(s_hist, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t* ht = label(s_hist, &lv_font_montserrat_16, theme::kText);
+  lv_label_set_text(ht, LV_SYMBOL_LIST " Past conversations");
+  lv_obj_set_pos(ht, 10, 6);
+  lv_obj_t* hh = label(s_hist, &lv_font_montserrat_12, theme::kMuted);
+  lv_label_set_text(hh, "Press/tap: continue   Backspace: back");
+  lv_obj_align(hh, LV_ALIGN_BOTTOM_LEFT, 10, -4);
+  s_histList = lv_obj_create(s_hist);
+  lv_obj_remove_style_all(s_histList);
+  lv_obj_set_pos(s_histList, 0, 30);
+  lv_obj_set_size(s_histList, kW, kH - kBarH - 30 - 20);
+  lv_obj_set_flex_flow(s_histList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_hor(s_histList, 8, 0);
+  lv_obj_set_style_pad_row(s_histList, 4, 0);
+  lv_obj_set_scroll_dir(s_histList, LV_DIR_VER);
+  for (int i = 0; i < (int)core::kChatKeep; i++) {
+    s_histRows[i] = makeRow(s_histList, 28);
+    lv_obj_set_width(s_histRows[i].left, kW - 40);
+    lv_label_set_long_mode(s_histRows[i].left, LV_LABEL_LONG_DOT);
+    onTap(s_histRows[i].root, [](int row) { pickHistory(row); }, i);
+  }
+  s_histEmpty = label(s_hist, &lv_font_montserrat_14, theme::kMuted);
+  lv_obj_align(s_histEmpty, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_add_flag(s_hist, LV_OBJ_FLAG_HIDDEN);
 
   lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
 }
@@ -127,6 +186,101 @@ static lv_obj_t* addMessage(Kind k, const char* text) {
 
 static void setBusy(bool busy) { show(s_spinner, busy); }
 
+// ---- history (M5e) -----------------------------------------------------------
+static void saveReply() {
+  if (s_reply.isEmpty()) return;
+  char conv[core::kChatIdLen];
+  relay::conversation(conv, sizeof(conv));
+  chatlog::append(conv, core::ChatKind::Assistant, s_reply.c_str());
+  s_reply = "";
+}
+
+static void saveLine(core::ChatKind k, const char* text) {
+  char conv[core::kChatIdLen];
+  relay::conversation(conv, sizeof(conv));
+  chatlog::append(conv, k, text);
+}
+
+static void showSaved(core::ChatKind k, const char* text) {
+  if (k == core::ChatKind::Tool) {
+    char buf[220];
+    snprintf(buf, sizeof(buf), LV_SYMBOL_RIGHT " %s", text);
+    addMessage(Kind::Tool, buf);
+  } else {
+    addMessage(k == core::ChatKind::User ? Kind::User : k == core::ChatKind::Assistant ? Kind::Assistant : Kind::Error,
+               text);
+  }
+}
+
+static void whenText(uint32_t t, char* out, size_t cap) {
+  if (!t) {
+    snprintf(out, cap, "-");
+    return;
+  }
+  time_t tt = t;
+  struct tm lt;
+  localtime_r(&tt, &lt);
+  strftime(out, cap, "%b %d %H:%M", &lt);
+}
+
+// Show a saved conversation and make the next question continue it.
+static void loadConversation(const core::ChatEntry& e, const char* note) {
+  lv_obj_clean(s_log);
+  s_current = nullptr;
+  s_reply = "";
+  s_pendingUser = "";
+  relay::setConversation(e.id);
+  chatlog::load(e.id, showSaved);
+  char when[24], buf[96];
+  whenText(e.t, when, sizeof(when));
+  snprintf(buf, sizeof(buf), note, when);
+  addMessage(Kind::Info, buf);
+  s_userScrollMs = 0;
+  s_needScroll = true;
+}
+
+static bool historyOpen() { return s_hist && visible(s_hist); }
+
+static void renderHistory() {
+  const auto& ix = chatlog::index();
+  size_t n = ix.size();
+  if (s_histSel >= (int)n) s_histSel = (int)n - 1;
+  if (s_histSel < 0) s_histSel = 0;
+  char when[24], buf[128];
+  for (size_t i = 0; i < core::kChatKeep; i++) {
+    bool used = i < n;
+    show(s_histRows[i].root, used);
+    if (!used) continue;
+    const core::ChatEntry& e = ix.at(n - 1 - i);  // newest first
+    whenText(e.t, when, sizeof(when));
+    snprintf(buf, sizeof(buf), "%s   %s", when, e.q[0] ? e.q : "(no question)");
+    setText(s_histRows[i].left, buf);
+    selectRow(s_histRows[i], (int)i == s_histSel);
+  }
+  show(s_histEmpty, n == 0);
+  lv_label_set_text(s_histEmpty, chatlog::available() ? "No saved conversations yet." : "No SD card: history is off.");
+}
+
+static void openHistory() {
+  chatlog::flush();
+  s_histSel = 0;
+  renderHistory();
+  show(s_hist, true);
+  lv_obj_scroll_to_y(s_histList, 0, LV_ANIM_OFF);
+}
+
+static void pickHistory(int row) {
+  const auto& ix = chatlog::index();
+  if (row < 0 || row >= (int)ix.size()) return;
+  if (relay::busy()) {
+    toast("Still answering; press the ball to stop");
+    return;
+  }
+  core::ChatEntry e = ix.at(ix.size() - 1 - row);
+  show(s_hist, false);
+  loadConversation(e, "Conversation from %s. Ask to continue it; /new starts a fresh one.");
+}
+
 static void showHelp() {
   const char* url = app::config().relayUrl;
   if (!url[0]) {
@@ -143,6 +297,14 @@ static void showHelp() {
 void open(std::function<void()> onExit) {
   s_onExit = std::move(onExit);
   show(s_root, true);
+  if (!s_restored) {  // first open since boot: continue the last saved conversation
+    s_restored = true;
+    const core::ChatEntry* last = chatlog::index().newest();
+    if (last && lv_obj_get_child_count(s_log) == 0 && !relay::hasConversation() && !relay::busy()) {
+      core::ChatEntry e = *last;
+      loadConversation(e, "Continuing your conversation from %s. /new starts a fresh one, /history lists others.");
+    }
+  }
   if (lv_obj_get_child_count(s_log) == 0) showHelp();
   setBusy(relay::busy());
   s_needScroll = true;
@@ -152,6 +314,7 @@ bool active() { return s_root && visible(s_root); }
 
 static void leave() {
   cancelVoice();
+  show(s_hist, false);
   show(s_root, false);
   auto cb = std::move(s_onExit);
   s_onExit = nullptr;
@@ -198,7 +361,7 @@ static void finishVoice() {
     addMessage(Kind::Info, "Didn't hear anything.");
     return;
   }
-  if (!relay::transcribe(audio::mic::samples(), n)) {
+  if (!relay::transcribe(audio::mic::data(), audio::mic::bytes())) {
     audio::mic::release();
     setVoice(Voice::None);
     addMessage(Kind::Error, "Couldn't send the recording.");
@@ -224,7 +387,14 @@ void cancelVoice() {
 static void sendInput() {
   const char* text = lv_textarea_get_text(s_input);
   if (!text[0]) return;
+  if (!strcmp(text, "/history")) {
+    lv_textarea_set_text(s_input, "");
+    openHistory();
+    return;
+  }
   if (!strcmp(text, "/new")) {
+    saveReply();
+    s_pendingUser = "";
     relay::newConversation();
     lv_obj_clean(s_log);
     s_current = nullptr;
@@ -245,6 +415,16 @@ static void sendInput() {
     return;
   }
   addMessage(Kind::User, text);
+  {  // history: a known conversation is saved now; a new one once its id arrives
+    char conv[core::kChatIdLen];
+    relay::conversation(conv, sizeof(conv));
+    if (conv[0]) {
+      chatlog::touch(conv, text);
+      chatlog::append(conv, core::ChatKind::User, text);
+    } else {
+      s_pendingUser = text;
+    }
+  }
   s_current = nullptr;
   lv_textarea_set_text(s_input, "");
   setBusy(true);
@@ -252,6 +432,17 @@ static void sendInput() {
 }
 
 void input(int key, const Nav& nav, uint32_t now) {
+  if (historyOpen()) {
+    int n = (int)chatlog::index().size();
+    if (nav.steps && n) {
+      s_histSel += nav.steps;
+      renderHistory();
+      lv_obj_scroll_to_view(s_histRows[s_histSel].root, LV_ANIM_ON);
+    }
+    if (nav.press || key == '\r' || key == '\n') pickHistory(s_histSel);
+    else if (key == 0x08 || nav.horiz < 0) show(s_hist, false);
+    return;
+  }
   if (nav.steps) {
     lv_obj_scroll_by_bounded(s_log, 0, -nav.steps * 30, LV_ANIM_ON);
     s_userScrollMs = now ? now : 1;
@@ -290,11 +481,17 @@ void poll(uint32_t now) {
     handled++;
     switch (e.kind) {
       case relay::EventKind::Start:
+        if (e.text && !s_pendingUser.isEmpty()) {  // a new conversation got its id
+          chatlog::touch(e.text, s_pendingUser.c_str());
+          chatlog::append(e.text, core::ChatKind::User, s_pendingUser.c_str());
+          s_pendingUser = "";
+        }
         break;
       case relay::EventKind::Text:
         if (e.text && e.text[0]) {
           if (!s_current) s_current = addMessage(Kind::Assistant, "");
           lv_label_ins_text(s_current, LV_LABEL_POS_LAST, e.text);
+          s_reply += e.text;
           trim();
           s_needScroll = true;
         }
@@ -304,14 +501,19 @@ void poll(uint32_t now) {
         snprintf(buf, sizeof(buf), LV_SYMBOL_RIGHT " %s", e.text ? e.text : "");
         addMessage(Kind::Tool, buf);
         s_current = nullptr;  // text after a tool call starts a new paragraph
+        saveReply();
+        saveLine(core::ChatKind::Tool, e.text ? e.text : "");
         break;
       }
       case relay::EventKind::Done:
         s_current = nullptr;
+        saveReply();
+        chatlog::flush();
         setBusy(false);
         if (!active()) toast(LV_SYMBOL_OK " Chat reply ready (press T)");
         break;
-      case relay::EventKind::Error:
+      case relay::EventKind::Error: {
+        bool wasVoice = s_voice != Voice::None;
         s_current = nullptr;
         if (s_voice == Voice::Transcribing) {
           audio::mic::release();
@@ -319,7 +521,13 @@ void poll(uint32_t now) {
         }
         setBusy(false);
         addMessage(Kind::Error, e.text ? e.text : "error");
+        if (!wasVoice && s_pendingUser.isEmpty()) {  // chat (not transcription) errors go in the history
+          saveReply();
+          saveLine(core::ChatKind::Error, e.text ? e.text : "error");
+        }
+        s_pendingUser = "";
         break;
+      }
       case relay::EventKind::Transcript:
         audio::mic::release();
         setVoice(Voice::None);

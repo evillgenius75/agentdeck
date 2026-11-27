@@ -7,6 +7,7 @@
 #include <esp_heap_caps.h>
 
 #include "../board/pins.h"
+#include "../core/adpcm.h"
 #include "../storage/logger.h"
 
 namespace audio::mic {
@@ -14,6 +15,10 @@ namespace audio::mic {
 static constexpr uint32_t kRate = 16000;
 static constexpr size_t kFrame = kRate / 50;  // 20 ms
 static constexpr size_t kMaxSamples = kRate * core::Endpointer::kMaxMs / 1000;
+// ADPCM buffer for kMaxSamples: whole 256-byte blocks of 505 samples (~240 KB).
+static constexpr size_t kBufBytes =
+    (kMaxSamples + core::AdpcmEncoder::kSamplesPerBlock - 1) / core::AdpcmEncoder::kSamplesPerBlock *
+    core::AdpcmEncoder::kBlockBytes;
 // ES7210 outputs MIC1 on the left slot and MIC2 on the right (no TDM). MIC1
 // is the one that hears you (mic_test: speech 66 vs 6 on MIC2).
 static constexpr int kChannel = 0;
@@ -21,7 +26,9 @@ static constexpr int kChannel = 0;
 static I2SClass s_i2s;
 static bool s_present = false;
 static bool s_codecOn = false;
-static int16_t* s_buf = nullptr;  // PSRAM, kMaxSamples
+static uint8_t* s_buf = nullptr;  // PSRAM ADPCM, only while recording/held
+static core::AdpcmEncoder s_enc;
+static volatile size_t s_bytes = 0;
 static volatile State s_state = State::Off;
 static volatile bool s_stopReq = false;
 static volatile size_t s_count = 0;
@@ -67,7 +74,9 @@ static void task(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     core::Endpointer ep;
+    static int16_t mono[kFrame];
     s_count = 0;
+    s_enc.begin(s_buf, kBufBytes);
     s_reason = core::Endpointer::Stop::None;
     while (!s_stopReq) {
       size_t got = s_i2s.readBytes((char*)frame, sizeof(frame));
@@ -75,10 +84,10 @@ static void task(void*) {
       if (!n) continue;
       size_t room = kMaxSamples - s_count;
       if (n > room) n = room;
-      int16_t* out = s_buf + s_count;
-      for (size_t i = 0; i < n; i++) out[i] = frame[i * 2 + kChannel];
+      for (size_t i = 0; i < n; i++) mono[i] = frame[i * 2 + kChannel];
+      s_enc.add(mono, n);
       s_count += n;
-      auto st = ep.feed(out, n, (uint32_t)(n * 1000 / kRate));
+      auto st = ep.feed(mono, n, (uint32_t)(n * 1000 / kRate));
       s_level = ep.level();
       s_elapsed = ep.elapsedMs();
       s_heard = ep.heardSpeech();
@@ -88,6 +97,7 @@ static void task(void*) {
       }
     }
     s_i2s.end();
+    s_bytes = s_enc.finish();
     s_level = 0;
     s_state = State::Stopped;
   }
@@ -97,11 +107,6 @@ bool begin() {
   Wire.beginTransmission(ES7210_ADDR);
   if (Wire.endTransmission() != 0) {
     logger::printf("[mic] ES7210 not found; voice input disabled");
-    return false;
-  }
-  s_buf = (int16_t*)heap_caps_malloc(kMaxSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-  if (!s_buf) {
-    logger::printf("[mic] no PSRAM for the recording buffer");
     return false;
   }
   if (!codec(true)) logger::printf("[mic] ES7210 init reported an error");
@@ -117,11 +122,19 @@ bool present() { return s_present; }
 
 bool start() {
   if (!s_present || s_state != State::Idle) return false;
+  s_buf = (uint8_t*)heap_caps_malloc(kBufBytes, MALLOC_CAP_SPIRAM);
+  if (!s_buf) {
+    logger::printf("[mic] no PSRAM for the recording buffer");
+    return false;
+  }
   if (!codec(true) || !i2sOn()) {
     logger::printf("[mic] start failed");
     codec(false);
+    heap_caps_free(s_buf);
+    s_buf = nullptr;
     return false;
   }
+  s_bytes = 0;
   s_stopReq = false;
   s_elapsed = 0;
   s_heard = false;
@@ -139,11 +152,15 @@ core::Endpointer::Stop stopReason() { return s_reason; }
 bool heardSpeech() { return s_heard; }
 uint16_t level() { return s_level; }
 uint32_t elapsedMs() { return s_elapsed; }
-const int16_t* samples() { return s_buf; }
+const uint8_t* data() { return s_buf; }
+size_t bytes() { return s_state == State::Stopped ? s_bytes : 0; }
 size_t sampleCount() { return s_state == State::Stopped ? s_count : 0; }
 
 void release() {
-  if (s_state == State::Stopped) s_state = State::Idle;
+  if (s_state != State::Stopped) return;
+  heap_caps_free(s_buf);
+  s_buf = nullptr;
+  s_state = State::Idle;
 }
 
 void poll() {

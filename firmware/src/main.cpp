@@ -18,6 +18,8 @@
 #include "storage/config_store.h"
 #include "storage/logger.h"
 #include "storage/sdcard.h"
+#include "storage/chatlog.h"
+#include "board/tls_alloc.h"
 #include "ui/ui.h"
 
 static TDeckDisplay tft;
@@ -29,6 +31,7 @@ void setup() {
   Serial.printf("\n[boot] AgentDeck %s\n", AGENTDECK_VERSION);
 
   board::begin();
+  board::useExternalTlsMemory();  // M5e: before any TLS or Wi-Fi
   tft.init();
   tft.setRotation(1);
   tft.fillScreen(TFT_BLACK);
@@ -36,6 +39,7 @@ void setup() {
   app::begin();
   auto sd = sdcard::mount();
   logger::begin();
+  chatlog::begin();
   logger::printf("[boot] AgentDeck %s, SD: %s", AGENTDECK_VERSION, sdcard::statusText(sd));
   auto src = config_store::load(app::config());
   logger::printf("[boot] config from %s, hostname %s, %u network(s)\n", config_store::sourceName(src),

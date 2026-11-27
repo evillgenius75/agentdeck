@@ -1,6 +1,8 @@
 // Microphone (M5d): ES7210 ADC on its own I2S port, 16 kHz mono 16-bit.
-// Records one voice question at a time into a PSRAM buffer on a background
-// task; core::Endpointer decides when you've stopped talking.
+// Records one voice question at a time on a background task, compressing it
+// to IMA ADPCM (core::AdpcmEncoder, 4:1) as it goes into a PSRAM buffer that
+// exists only while a recording is held (M5e). core::Endpointer decides when
+// you've stopped talking.
 // begin/start/poll/release/testLevels: loop/UI task only (they use I2C).
 #pragma once
 #include <stddef.h>
@@ -23,10 +25,11 @@ bool heardSpeech();
 uint16_t level();       // current RMS for a level bar
 uint32_t elapsedMs();
 
-// The recording, valid while Stopped and until release().
-const int16_t* samples();
-size_t sampleCount();
-void release();  // back to Idle
+// The recording as IMA ADPCM blocks, valid while Stopped and until release().
+const uint8_t* data();
+size_t bytes();
+size_t sampleCount();  // samples recorded (for "too short" checks)
+void release();        // back to Idle; frees the buffer
 
 void poll();     // power the ADC down after a recording ends
 

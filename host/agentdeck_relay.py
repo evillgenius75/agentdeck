@@ -29,6 +29,7 @@ Files (mode 600, in ~/.config/agentdeck-relay/):
 
 Python 3.9+, standard library only.
 """
+import array
 import hmac
 import json
 import os
@@ -60,6 +61,52 @@ STT_TIMEOUT_S = 60
 AUDIO_RATE = 16000
 MAX_AUDIO_SECONDS = 30
 MAX_AUDIO_BYTES = AUDIO_RATE * 2 * MAX_AUDIO_SECONDS   # 960,000 bytes (s16le mono)
+# M5e: the device sends IMA ADPCM (4:1) in WAV-style mono blocks of 256 bytes
+# (int16 first sample, uint8 step index, uint8 0, 252 bytes of nibbles, low
+# nibble first = 505 samples). Decoded here to s16le for the STT service.
+ADPCM_BLOCK = 256
+ADPCM_SAMPLES_PER_BLOCK = 505
+MAX_ADPCM_BYTES = -(-AUDIO_RATE * MAX_AUDIO_SECONDS // ADPCM_SAMPLES_PER_BLOCK) * ADPCM_BLOCK
+
+_ADPCM_STEP = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88,
+    97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660,
+    4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+    18500, 20350, 22385, 24623, 27086, 29794, 32767]
+_ADPCM_INDEX = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
+
+
+def ima_adpcm_decode(data):
+    """Decode device ADPCM blocks to s16le bytes. Raises ValueError on bad framing."""
+    if not data or len(data) % ADPCM_BLOCK:
+        raise ValueError("ADPCM length must be a multiple of %d" % ADPCM_BLOCK)
+    out = array.array("h")
+    step_t, index_t = _ADPCM_STEP, _ADPCM_INDEX
+    for b in range(0, len(data), ADPCM_BLOCK):
+        pred = int.from_bytes(data[b:b + 2], "little", signed=True)
+        idx = data[b + 2]
+        if idx > 88:
+            raise ValueError("bad ADPCM step index")
+        out.append(pred)
+        for byte in data[b + 4:b + ADPCM_BLOCK]:
+            for nib in (byte & 0x0F, byte >> 4):
+                step = step_t[idx]
+                delta = step >> 3
+                if nib & 4:
+                    delta += step
+                if nib & 2:
+                    delta += step >> 1
+                if nib & 1:
+                    delta += step >> 2
+                pred = pred - delta if nib & 8 else pred + delta
+                pred = 32767 if pred > 32767 else -32768 if pred < -32768 else pred
+                idx += index_t[nib]
+                idx = 0 if idx < 0 else 88 if idx > 88 else idx
+                out.append(pred)
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
 STT_DOWN_MESSAGE = "Speech service unavailable"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -371,20 +418,26 @@ def make_handler(relay):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if length > MAX_AUDIO_BYTES:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype not in ("audio/l16", "audio/x-ima-adpcm"):
+                return self.send_json(415, {"error": "expected audio/L16 or audio/x-ima-adpcm, rate=16000"})
+            adpcm = ctype == "audio/x-ima-adpcm"
+            if length > (MAX_ADPCM_BYTES if adpcm else MAX_AUDIO_BYTES):
                 return self.send_json(413, {"error": "audio longer than %d s" % MAX_AUDIO_SECONDS})
             if length < 2:
                 return self.send_json(400, {"error": "empty audio"})
-            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ctype != "audio/l16":
-                return self.send_json(415, {"error": "expected audio/L16;rate=16000"})
             pcm = self.rfile.read(length)   # held in memory only, never written to disk
             if len(pcm) != length:
                 return self.send_json(400, {"error": "short body"})
+            if adpcm:
+                try:
+                    pcm = ima_adpcm_decode(pcm)[:MAX_AUDIO_BYTES]  # drop last-block padding past 30 s
+                except ValueError as e:
+                    return self.send_json(400, {"error": str(e)})
             if not relay.busy.acquire(blocking=False):
                 return self.send_json(409, {"error": "busy"})
             try:
-                code, obj = relay.forward_audio(pcm, self.headers.get("Content-Type"))
+                code, obj = relay.forward_audio(pcm, "audio/L16;rate=%d" % AUDIO_RATE)
             finally:
                 relay.busy.release()
             self.send_json(code, obj)

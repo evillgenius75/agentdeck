@@ -21,8 +21,8 @@ static constexpr size_t kMaxLine = 4096;
 struct Request {
   bool transcribe;
   char* text;          // chat message (heap), or null
-  const int16_t* pcm;  // transcribe: 16 kHz mono samples, owned by the caller
-  size_t samples;
+  const uint8_t* audio;  // transcribe: ADPCM bytes, owned by the caller
+  size_t bytes;
 };
 static QueueHandle_t s_requests;  // Request* (heap)
 static QueueHandle_t s_events;    // Event
@@ -313,18 +313,17 @@ static const char* transcribeError(int code) {
 }
 
 // M5d: upload a recording, get the transcript back as one Transcript event.
-static void runTranscribe(const int16_t* pcm, size_t samples) {
+static void runTranscribe(const uint8_t* audio, size_t bytes) {
   Conn k;
   if (!openConn(k, "voice")) return;
   Client* c = k.c;
-  size_t bytes = samples * sizeof(int16_t);
-  String head = requestHead(k, "/v1/transcribe", "audio/L16;rate=16000", "application/json", bytes);
+  String head = requestHead(k, "/v1/transcribe", "audio/x-ima-adpcm;rate=16000;block=256", "application/json", bytes);
   c->write((const uint8_t*)head.c_str(), head.length());
-  const uint8_t* p = (const uint8_t*)pcm;
+  const uint8_t* p = audio;
   size_t sent = 0;
   while (sent < bytes) {
     if (s_cancel || !c->connected()) break;
-    size_t n = bytes - sent > 4096 ? 4096 : bytes - sent;
+    size_t n = bytes - sent > 16384 ? 16384 : bytes - sent;  // bigger TLS records, less overhead
     size_t w = c->write(p + sent, n);
     if (w == 0) break;
     sent += w;
@@ -368,7 +367,7 @@ static void task(void*) {
     Request* r = nullptr;
     if (xQueueReceive(s_requests, &r, portMAX_DELAY) != pdTRUE || !r) continue;
     s_cancel = false;
-    if (r->transcribe) runTranscribe(r->pcm, r->samples);
+    if (r->transcribe) runTranscribe(r->audio, r->bytes);
     else runRequest(r->text);
     if (r->text) free(r->text);
     delete r;
@@ -406,13 +405,25 @@ bool send(const char* message) {
   return enqueue(new Request{false, m, nullptr, 0});
 }
 
-bool transcribe(const int16_t* pcm, size_t samples) {
-  if (s_busy || !configured() || !pcm || !samples) return false;
-  return enqueue(new Request{true, nullptr, pcm, samples});
+bool transcribe(const uint8_t* adpcm, size_t bytes) {
+  if (s_busy || !configured() || !adpcm || !bytes) return false;
+  return enqueue(new Request{true, nullptr, adpcm, bytes});
 }
 
 void cancel() {
   if (s_busy) s_cancel = true;
+}
+
+void conversation(char* out, size_t cap) {
+  xSemaphoreTake(s_convMutex, portMAX_DELAY);
+  snprintf(out, cap, "%s", s_conversation);
+  xSemaphoreGive(s_convMutex);
+}
+
+void setConversation(const char* id) {
+  xSemaphoreTake(s_convMutex, portMAX_DELAY);
+  snprintf(s_conversation, sizeof(s_conversation), "%s", id ? id : "");
+  xSemaphoreGive(s_convMutex);
 }
 
 void newConversation() {

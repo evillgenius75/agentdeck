@@ -1,4 +1,5 @@
 """Tests for host/agentdeck_relay.py (chat relay, PRD FR-10)."""
+import array
 import http.client
 import json
 import os
@@ -378,3 +379,75 @@ def test_chat_blocked_during_transcription(server, fake_stt):
     fake_stt.release.set()
     t.join(5)
     assert result["r"][0] == 200
+
+
+# ---- M5e: IMA ADPCM uploads ---------------------------------------------------
+
+ADPCM_CT = "audio/x-ima-adpcm;rate=16000;block=256"
+
+
+def adpcm_encode(samples):
+    """Test-side IMA ADPCM encoder matching firmware/src/core/adpcm.cpp."""
+    out = bytearray()
+    idx = 0
+    i = 0
+    while i < len(samples):
+        block = samples[i:i + relay.ADPCM_SAMPLES_PER_BLOCK]
+        i += relay.ADPCM_SAMPLES_PER_BLOCK
+        pred = block[0]
+        hdr = bytearray(pred.to_bytes(2, "little", signed=True)) + bytes([idx, 0])
+        codes = []
+        for s in block[1:]:
+            diff = s - pred
+            nib = 0
+            if diff < 0:
+                nib, diff = 8, -diff
+            step = relay._ADPCM_STEP[idx]
+            delta = step >> 3
+            if diff >= step:
+                nib |= 4; diff -= step; delta += step
+            step >>= 1
+            if diff >= step:
+                nib |= 2; diff -= step; delta += step
+            step >>= 1
+            if diff >= step:
+                nib |= 1; delta += step
+            pred = max(-32768, min(32767, pred - delta if nib & 8 else pred + delta))
+            idx = max(0, min(88, idx + relay._ADPCM_INDEX[nib]))
+            codes.append(nib)
+        codes += [0] * (504 - len(codes))
+        body = bytes(codes[k] | (codes[k + 1] << 4) for k in range(0, 504, 2))
+        out += hdr + body
+    return bytes(out)
+
+
+def test_adpcm_decode_round_trip():
+    import math
+    pcm = [int(6000 * math.sin(2 * math.pi * 220 * n / 16000)) for n in range(16000)]
+    data = adpcm_encode(pcm)
+    assert len(data) == 32 * 256                       # 4:1
+    dec = array.array("h", relay.ima_adpcm_decode(data))
+    assert len(dec) == 32 * 505 and dec[0] == pcm[0]
+    err = sum((a - b) ** 2 for a, b in zip(pcm, dec)) / len(pcm)
+    sig = sum(a * a for a in pcm) / len(pcm)
+    assert 10 * math.log10(sig / (err + 1)) > 20      # same quality bar as the firmware test
+
+
+def test_adpcm_decode_rejects_bad_framing():
+    with pytest.raises(ValueError):
+        relay.ima_adpcm_decode(b"\0" * 300)            # not whole blocks
+    with pytest.raises(ValueError):
+        relay.ima_adpcm_decode(b"\0\0\x59\0" + b"\0" * 252)   # step index 89
+
+
+def test_transcribe_adpcm_forwards_l16(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    data = adpcm_encode([1000] * 1010)
+    status, body = transcribe(server, data, ctype=ADPCM_CT)
+    assert status == 200 and body["text"]
+    path, ctype, got = fake_stt.requests[0]
+    assert ctype == "audio/L16;rate=16000"
+    assert got == relay.ima_adpcm_decode(data)          # decoded before forwarding
+    assert transcribe(server, b"\0" * 300, ctype=ADPCM_CT)[0] == 400
+    assert transcribe(server, b"\0" * (relay.MAX_ADPCM_BYTES + 256), ctype=ADPCM_CT)[0] == 413
+    assert len(fake_stt.requests) == 1

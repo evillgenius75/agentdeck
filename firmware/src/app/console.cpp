@@ -5,6 +5,7 @@
 
 #include "../api/server.h"
 #include "../audio/mic.h"
+#include "../net/relay_client.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
 #include "../storage/logger.h"
@@ -89,6 +90,11 @@ static void handle(const String& raw) {
     } else {
       out["error"] = "kind must be waiting, approval, done or error";
     }
+  } else if (strcmp(cmd, "chat") == 0) {
+    // Test hook (M5e): {"cmd":"chat","message":"..."} sends through the normal
+    // chat path; the reply shows on the chat screen. Used for memory checks.
+    const char* m = in["message"] | "";
+    out["ok"] = relay::send(m);
   } else if (strcmp(cmd, "mic_test") == 0) {
     // {"cmd":"mic_test","ms":3000}: RMS of each mic channel while you talk.
     uint32_t ms = in["ms"] | 3000;

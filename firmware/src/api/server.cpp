@@ -2,6 +2,7 @@
 
 #include <ArduinoJson.h>
 #include <ESPAsyncWebServer.h>
+#include <esp_heap_caps.h>
 #include <WiFi.h>
 
 #include "../app/approvals.h"
@@ -367,6 +368,7 @@ static void handleHealth(AsyncWebServerRequest* req) {
   d["uptime_s"] = millis() / 1000;
   d["free_heap"] = ESP.getFreeHeap();
   d["min_free_heap"] = ESP.getMinFreeHeap();
+  d["largest_free_block"] = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   d["free_psram"] = ESP.getFreePsram();
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();

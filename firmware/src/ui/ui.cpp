@@ -18,6 +18,7 @@
 #include "../input/touch.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
+#include "../storage/chatlog.h"
 #include "../storage/logger.h"
 #include "../storage/sdcard.h"
 #include "chat.h"
@@ -914,6 +915,7 @@ void loop() {
     if (++flushTick >= 3) {  // write buffered log lines every ~3 s
       flushTick = 0;
       logger::flush();
+      chatlog::flush();
     }
   }
   if (s_pending || sec) {
