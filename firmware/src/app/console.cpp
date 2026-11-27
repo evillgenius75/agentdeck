@@ -52,6 +52,8 @@ static void handle(const String& raw) {
     out["screen_timeout_s"] = cfg.screenTimeoutS;
     out["muted"] = app::muted();
     out["quiet_now"] = alerts::inQuietHours();
+    out["relay_url"] = cfg.relayUrl;
+    out["relay_token_set"] = cfg.relayToken[0] != 0;  // never echo the token
     if (app::epochNow()) {
       time_t t = time(nullptr);
       struct tm lt;
@@ -102,6 +104,20 @@ static void handle(const String& raw) {
     if (in["quiet_off"] | false) cfg.quietStartMin = cfg.quietEndMin = -1;
     if (in["brightness"].is<int>()) cfg.brightness = constrain((int)in["brightness"], 1, 16);
     if (in["screen_timeout_s"].is<int>()) cfg.screenTimeoutS = constrain((int)in["screen_timeout_s"], 0, 3600);
+    // Chat relay (M5b): long tokens are easier to send over USB than to type.
+    if (in["relay_url"].is<const char*>() || in["relay_token"].is<const char*>()) {
+      const char* u = in["relay_url"] | cfg.relayUrl;
+      const char* t = in["relay_token"] | cfg.relayToken;
+      if (core::validRelayUrl(u) && core::validRelayToken(t)) {
+        char ub[core::kRelayUrlLen], tb[core::kRelayTokenLen];
+        snprintf(ub, sizeof(ub), "%s", u);
+        snprintf(tb, sizeof(tb), "%s", t);
+        memcpy(cfg.relayUrl, ub, sizeof(ub));
+        memcpy(cfg.relayToken, tb, sizeof(tb));
+      } else {
+        ok = false;
+      }
+    }
     ok = ok && config_store::save(cfg);
     out["ok"] = ok;
   } else {

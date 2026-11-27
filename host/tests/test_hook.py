@@ -249,6 +249,18 @@ def test_skipped_tools_never_reach_device(env, monkeypatch):
         deck.close()
 
 
+def test_disable_env_skips_everything(env, monkeypatch):
+    deck = FakeDeck()
+    try:
+        use(monkeypatch, deck.url)
+        monkeypatch.setenv("AGENTDECK_DISABLE", "1")
+        assert run(perm_event()) == ""
+        assert run({"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/x"}) == ""
+        assert deck.requests == []
+    finally:
+        deck.close()
+
+
 def test_no_config_no_output(env):
     assert run(perm_event()) == ""
 

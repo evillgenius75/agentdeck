@@ -3,7 +3,9 @@
 #include <unity.h>
 
 #include "core/api.h"
+#include "core/chunked.h"
 #include "core/config.h"
+#include <string>
 #include "core/format.h"
 #include "core/alerts.h"
 #include "core/wav.h"
@@ -575,8 +577,88 @@ static void test_parse_approval() {
   TEST_ASSERT_EQUAL_UINT32(60, b.req.timeoutS);
 }
 
+static void test_relay_config_round_trip() {
+  Config c;
+  setDefaults(c);
+  TEST_ASSERT_EQUAL_STRING("", c.relayUrl);
+  copyStr(c.relayUrl, sizeof c.relayUrl, "https://srv.tail1234.ts.net");
+  copyStr(c.relayToken, sizeof c.relayToken, "abcDEF123_-xyz");
+  char buf[2048];
+  size_t n = serializeConfig(c, buf, sizeof buf, false);
+  TEST_ASSERT_TRUE(n > 0);
+  Config d;
+  TEST_ASSERT_TRUE(parseConfig(buf, n, d));
+  TEST_ASSERT_EQUAL_STRING("https://srv.tail1234.ts.net", d.relayUrl);
+  TEST_ASSERT_EQUAL_STRING("abcDEF123_-xyz", d.relayToken);
+}
+
+static void test_relay_config_validation() {
+  TEST_ASSERT_TRUE(validRelayUrl(""));
+  TEST_ASSERT_TRUE(validRelayUrl("http://192.168.1.5:8788"));
+  TEST_ASSERT_FALSE(validRelayUrl("ftp://x"));
+  TEST_ASSERT_FALSE(validRelayUrl("https://"));
+  TEST_ASSERT_FALSE(validRelayUrl("https://a b"));
+  TEST_ASSERT_TRUE(validRelayToken(""));
+  TEST_ASSERT_FALSE(validRelayToken("has space"));
+  const char* bad = "{\"relay\":{\"url\":\"javascript:x\",\"token\":\"t\"}}";
+  Config c;
+  parseConfig(bad, strlen(bad), c);
+  TEST_ASSERT_EQUAL_STRING("", c.relayUrl);
+}
+
+static std::string dechunk(const char* wire, ChunkedDecoder& d) {
+  std::string out;
+  for (const char* p = wire; *p; p++) {
+    int b = d.feed((uint8_t)*p);
+    if (b >= 0) out += (char)b;
+  }
+  return out;
+}
+
+static void test_chunked_decodes_stream() {
+  ChunkedDecoder d;
+  // Two NDJSON lines split across chunks the way a proxy would, including a
+  // chunk boundary in the middle of a line, then the terminating chunk.
+  const char* wire = "11\r\n{\"type\":\"start\"}\n\r\n8\r\n{\"type\":\r\na\r\n\"done\"}\nXX\r\n0\r\n\r\n";
+  std::string out = dechunk(wire, d);
+  TEST_ASSERT_EQUAL_STRING("{\"type\":\"start\"}\n{\"type\":\"done\"}\nXX", out.c_str());
+  TEST_ASSERT_TRUE(d.done());
+  TEST_ASSERT_FALSE(d.error());
+}
+
+static void test_chunked_byte_at_a_time_and_ext() {
+  ChunkedDecoder d;
+  // Upper-case hex, a chunk extension, a trailer header, and bare LF line ends.
+  std::string out = dechunk("A;name=x\r\n0123456789\r\n1\nZ\n0\r\nX-T: 1\r\n\r\n", d);
+  TEST_ASSERT_EQUAL_STRING("0123456789Z", out.c_str());
+  TEST_ASSERT_TRUE(d.done());
+  // Bytes after the end are ignored.
+  TEST_ASSERT_EQUAL_INT(-1, d.feed('q'));
+}
+
+static void test_chunked_errors() {
+  ChunkedDecoder a;
+  dechunk("zz\r\n", a);
+  TEST_ASSERT_TRUE(a.error());
+  ChunkedDecoder b;
+  dechunk("\r\n", b);  // size line with no digits
+  TEST_ASSERT_TRUE(b.error());
+  ChunkedDecoder c;
+  dechunk("2\r\nabX", c);  // data not followed by CRLF
+  TEST_ASSERT_TRUE(c.error());
+  ChunkedDecoder e;
+  dechunk("FFFFFFFFFF\r\n", e);  // overflow
+  TEST_ASSERT_TRUE(e.error());
+  ChunkedDecoder f;
+  dechunk("3\r\nab", f);  // incomplete: neither done nor error
+  TEST_ASSERT_FALSE(f.done());
+  TEST_ASSERT_FALSE(f.error());
+}
+
 int main() {
   UNITY_BEGIN();
+  RUN_TEST(test_relay_config_round_trip);
+  RUN_TEST(test_relay_config_validation);
   RUN_TEST(test_approval_queue_fifo_and_decide);
   RUN_TEST(test_approval_expiry_never_allows);
   RUN_TEST(test_approval_cancel_and_purge);
@@ -621,5 +703,8 @@ int main() {
   RUN_TEST(test_token_generation);
   RUN_TEST(test_network_order_and_upsert);
   RUN_TEST(test_parse_clock);
+  RUN_TEST(test_chunked_decodes_stream);
+  RUN_TEST(test_chunked_byte_at_a_time_and_ext);
+  RUN_TEST(test_chunked_errors);
   return UNITY_END();
 }

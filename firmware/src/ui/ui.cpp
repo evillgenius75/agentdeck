@@ -19,6 +19,7 @@
 #include "../storage/config_store.h"
 #include "../storage/logger.h"
 #include "../storage/sdcard.h"
+#include "chat.h"
 #include "port.h"
 #include "settings.h"
 #include "textentry.h"
@@ -555,6 +556,10 @@ static void homeKey(int k, uint32_t now) {
       setView(View::Overlay);
       settings::open([] { goHome(); });
       break;
+    case 't':
+      setView(View::Overlay);
+      chat::open([] { goHome(); });
+      break;
     case 'd': {
       if (s_n == 0) break;
       const char* id = s_snap[s_sel].id;
@@ -699,6 +704,10 @@ static void handleInput(uint32_t now) {
     settings::input(k, nav, now);
     return;
   }
+  if (chat::active()) {
+    chat::input(k, nav, now);
+    return;
+  }
 
   if (nav.steps) moveSelection(nav.steps);
   else if (nav.horiz < 0 && s_view != View::Home) goHome();
@@ -776,6 +785,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   buildDetail(scr);
   settings::build(scr, configSource);
   wizard::build(scr);
+  chat::build(scr);
   textentry::build(scr);
   buildModal(scr);
   buildFlash();
@@ -816,6 +826,7 @@ void loop() {
   }
   wizard::render(now);
   settings::render(now);
+  chat::poll(now);
   autoWizard(now);
   renderModal(now);
   power(now);

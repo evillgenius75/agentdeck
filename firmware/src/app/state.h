@@ -12,7 +12,7 @@
 
 namespace app {
 
-enum class Change : uint8_t { Sessions, Network, Config, Approvals };
+enum class Change : uint8_t { Sessions, Network, Config, Approvals, Chat };
 
 void begin();
 

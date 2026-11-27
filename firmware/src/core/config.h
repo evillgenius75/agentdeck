@@ -11,6 +11,8 @@ constexpr size_t kPskLen = 64;      // 63 + NUL
 constexpr size_t kTokenLen = 25;    // 24 + NUL (FR-8.3)
 constexpr size_t kHostnameLen = 32;
 constexpr size_t kTimezoneLen = 64;
+constexpr size_t kRelayUrlLen = 128;   // chat relay (M5b)
+constexpr size_t kRelayTokenLen = 65;  // up to 64 chars + NUL
 
 enum class Volume : uint8_t { Off, Low, Medium, High };
 
@@ -32,7 +34,14 @@ struct Config {
   uint8_t brightness;     // 1..16
   uint16_t screenTimeoutS;
   bool legacyStatusEnabled;
+  char relayUrl[kRelayUrlLen];      // e.g. "https://server.tailnet.ts.net", "" = chat off
+  char relayToken[kRelayTokenLen];
 };
+
+// Chat relay settings are accepted only if the URL is http(s) and the token
+// is printable ASCII without spaces. Both may be empty (chat disabled).
+bool validRelayUrl(const char* url);
+bool validRelayToken(const char* token);
 
 void setDefaults(Config& c);
 

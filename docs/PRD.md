@@ -227,6 +227,14 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 
 - FR-9.1 Should accept a firmware upload over HTTP at `POST /api/v1/ota` (token required), with dual-partition rollback if the new image fails to boot.
 
+### FR-10 Chat (added in M5b)
+
+- FR-10.1 `T` on Home opens a chat screen: type a question on the keyboard, Enter sends it, and the reply streams into a scrolling transcript. A trackball press stops a reply; `/new` starts a new conversation; Backspace on an empty line goes back.
+- FR-10.2 Messages go over HTTPS to a relay on the user's always-on server (`host/agentdeck_relay.py`), published with Tailscale Funnel so it works on any Wi-Fi. The relay runs `claude -p` in the server's home folder with the server's own token, which never leaves the server.
+- FR-10.3 The relay requires its own bearer token (constant-time compare, rate-limited), handles one chat at a time, caps a reply at 180 s and only resumes conversations it created.
+- FR-10.4 v1 chats are read-only: only read and web tools are available and anything needing permission is denied. Device approvals for actions in chats come later.
+- FR-10.5 Approvals and alerts take priority over the chat screen; a reply that finishes while chat is hidden shows a toast.
+
 ## Host integration (Claude Code)
 
 One small host-side program, `agentdeck-hook`, connects Claude Code to the device. Claude Code runs it for each hook event; it reads the event JSON from stdin and calls the device API.
@@ -274,7 +282,7 @@ One small host-side program, `agentdeck-hook`, connects Claude Code to the devic
 | NFR-6 | Recovery | A hardware watchdog reboots a hung device within 10 s; it boots back to a usable state. | Forced hang test |
 | NFR-7 | Security | Mutating endpoints need the bearer token; it is compared in constant time; failed attempts are rate-limited to 5 per minute per IP. | API tests |
 | NFR-8 | Security | The device never stores or shows full tool input beyond the 1 KB truncated, masked detail. | Code review + test |
-| NFR-9 | Privacy | No outbound traffic except NTP and mDNS. No telemetry. | Packet capture |
+| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10). No telemetry. | Packet capture |
 | NFR-10 | Power | On battery with screen timeout 60 s: at least 8 h of normal use. Screen dims to 30% after 30 s idle. | Battery run-down test |
 | NFR-11 | Code quality | Firmware builds with no warnings at `-Wall`; core logic (session store, API parsing, config) is free of Arduino and hardware calls so it runs in native unit tests. | CI build |
 

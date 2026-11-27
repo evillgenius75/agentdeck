@@ -40,6 +40,29 @@ static bool validHostname(const char* h) {
   return h[0] != '-' && h[n - 1] != '-';
 }
 
+bool validRelayUrl(const char* u) {
+  if (!u) return false;
+  size_t n = strlen(u);
+  if (n == 0) return true;
+  if (n >= kRelayUrlLen) return false;
+  bool https = strncmp(u, "https://", 8) == 0, http = strncmp(u, "http://", 7) == 0;
+  if (!https && !http) return false;
+  const char* host = u + (https ? 8 : 7);
+  if (!*host || *host == '/') return false;
+  for (const char* p = u; *p; p++)
+    if (*p <= ' ' || *p >= 0x7f) return false;
+  return true;
+}
+
+bool validRelayToken(const char* t) {
+  if (!t) return false;
+  size_t n = strlen(t);
+  if (n >= kRelayTokenLen) return false;
+  for (size_t i = 0; i < n; i++)
+    if (t[i] <= ' ' || t[i] >= 0x7f) return false;
+  return true;
+}
+
 static const char* const kVolumeNames[] = {"off", "low", "medium", "high"};
 
 bool parseConfig(const char* json, size_t len, Config& c) {
@@ -86,6 +109,13 @@ bool parseConfig(const char* json, size_t len, Config& c) {
   if (st >= 0 && st <= 3600) c.screenTimeoutS = (uint16_t)st;
 
   if (o["legacy_status_enabled"].is<bool>()) c.legacyStatusEnabled = o["legacy_status_enabled"];
+
+  const char* ru = o["relay"]["url"] | "";
+  const char* rt = o["relay"]["token"] | "";
+  if (validRelayUrl(ru) && validRelayToken(rt)) {
+    copyStr(c.relayUrl, sizeof(c.relayUrl), ru);
+    copyStr(c.relayToken, sizeof(c.relayToken), rt);
+  }
   return true;
 }
 
@@ -114,6 +144,10 @@ size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty) {
   doc["brightness"] = c.brightness;
   doc["screen_timeout_s"] = c.screenTimeoutS;
   doc["legacy_status_enabled"] = c.legacyStatusEnabled;
+  if (c.relayUrl[0]) {
+    doc["relay"]["url"] = c.relayUrl;
+    doc["relay"]["token"] = c.relayToken;
+  }
 
   size_t need = pretty ? measureJsonPretty(doc) : measureJson(doc);
   if (need + 1 > cap) return 0;

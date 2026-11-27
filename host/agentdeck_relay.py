@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""AgentDeck chat relay (M5b, PRD FR-10).
+
+Runs on the always-on server, published with Tailscale Funnel. The T-Deck
+POSTs a question; the relay runs `claude -p` in the server's home folder
+with read-only tools and streams the reply back as newline-delimited JSON.
+
+  POST /v1/chat   {"conversation": <uuid|null>, "message": "..."}
+      -> {"type":"start","conversation":"<uuid>"}
+         {"type":"text","text":"..."}            (incremental)
+         {"type":"tool","name":"Read","detail":"~/notes.txt"}
+         {"type":"ping"}                          (keep-alive every 15 s)
+         {"type":"done"} | {"type":"error","message":"..."}
+  GET  /v1/health -> {"ok": true, "version": "..."}   (no auth)
+
+Usage:
+  agentdeck_relay.py init     create config + relay token if missing
+  agentdeck_relay.py serve    run the server (systemd runs this)
+  agentdeck_relay.py token    print the relay token
+
+Files (mode 600, in ~/.config/agentdeck-relay/):
+  config.json  {"token", "port", "cwd", "claude"}
+  env          KEY=VALUE lines (CLAUDE_CODE_OAUTH_TOKEN) passed to claude
+  state.json   conversations this relay created (only these can be resumed)
+
+Python 3.9+, standard library only.
+"""
+import hmac
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "0.1.0"
+MAX_MESSAGE_CHARS = 2000
+MAX_BODY_BYTES = 8 * 1024
+REPLY_TIMEOUT_S = 180
+PING_EVERY_S = 15
+MAX_CONVERSATIONS = 200
+READ_ONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
+SYSTEM_PROMPT = ("Your answers are shown on a 320x240 handheld screen: be concise, use plain text, "
+                 "no markdown tables or headings.")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+FAIL_LIMIT = 5          # failed auths per client per window
+FAIL_WINDOW_S = 60
+GLOBAL_FAIL_LIMIT = 30  # across all clients: lock everyone out for a window
+
+
+def config_dir():
+    return os.environ.get("AGENTDECK_RELAY_DIR") or os.path.join(os.path.expanduser("~"), ".config", "agentdeck-relay")
+
+
+def _write_private(path, text):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_config(create=False):
+    d = config_dir()
+    path = os.path.join(d, "config.json")
+    cfg = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        if not create:
+            raise SystemExit("no relay config at %s; run: agentdeck_relay.py init" % path)
+    changed = False
+    if not isinstance(cfg.get("token"), str) or len(cfg["token"]) < 24:
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        cfg["token"] = "".join(secrets.choice(alphabet) for _ in range(32))
+        changed = True
+    for key, default in (("port", 8788), ("cwd", "~"), ("claude", "~/.local/bin/claude")):
+        if key not in cfg:
+            cfg[key] = default
+            changed = True
+    if changed and create:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        _write_private(path, json.dumps(cfg, indent=2) + "\n")
+    return cfg
+
+
+def load_env_file():
+    """KEY=VALUE lines (optional 'export ', optional quotes); comments ignored."""
+    env = {}
+    try:
+        with open(os.path.join(config_dir(), "env"), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, sep, value = line.partition("=")
+                if not sep or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                env[key] = value
+    except OSError:
+        pass
+    return env
+
+
+class State:
+    """Conversations created by this relay (only these may be resumed)."""
+
+    def __init__(self):
+        self.path = os.path.join(config_dir(), "state.json")
+        self.lock = threading.Lock()
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                self.conversations = [c for c in json.load(f).get("conversations", []) if UUID_RE.match(str(c))]
+        except (OSError, ValueError, AttributeError):
+            self.conversations = []
+
+    def known(self, conv):
+        with self.lock:
+            return conv in self.conversations
+
+    def add(self, conv):
+        with self.lock:
+            if conv in self.conversations:
+                return
+            self.conversations = (self.conversations + [conv])[-MAX_CONVERSATIONS:]
+            try:
+                os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+                _write_private(self.path, json.dumps({"conversations": self.conversations}))
+            except OSError:
+                pass
+
+
+class RateLimiter:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fails = {}       # client -> [timestamps]
+        self.global_fails = []
+
+    def _prune(self, now):
+        cutoff = now - FAIL_WINDOW_S
+        self.global_fails = [t for t in self.global_fails if t > cutoff]
+        for k in list(self.fails):
+            self.fails[k] = [t for t in self.fails[k] if t > cutoff]
+            if not self.fails[k]:
+                del self.fails[k]
+
+    def blocked(self, client, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            self._prune(now)
+            return len(self.global_fails) >= GLOBAL_FAIL_LIMIT or len(self.fails.get(client, [])) >= FAIL_LIMIT
+
+    def failure(self, client, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            self.fails.setdefault(client, []).append(now)
+            self.global_fails.append(now)
+
+
+def tool_detail(name, inp):
+    """Short description of a tool call for the device's transcript."""
+    if not isinstance(inp, dict):
+        return ""
+    for key in ("file_path", "pattern", "query", "url", "command", "path"):
+        v = inp.get(key)
+        if isinstance(v, str) and v:
+            home = os.path.expanduser("~")
+            if v.startswith(home):
+                v = "~" + v[len(home):]
+            return v[:120]
+    return ""
+
+
+def translate(event):
+    """Map one claude stream-json event to zero or more relay lines."""
+    if not isinstance(event, dict):
+        return []
+    t = event.get("type")
+    if event.get("parent_tool_use_id"):  # inside a subagent: keep the device transcript top-level
+        return []
+    if t == "stream_event":
+        ev = event.get("event") or {}
+        if ev.get("type") == "content_block_delta":
+            delta = ev.get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):
+                return [{"type": "text", "text": delta["text"]}]
+        return []
+    if t == "assistant":
+        out = []
+        for block in (event.get("message") or {}).get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                name = str(block.get("name") or "tool")
+                out.append({"type": "tool", "name": name, "detail": tool_detail(name, block.get("input"))})
+        return out
+    if t == "result":
+        if event.get("subtype") == "success" and not event.get("is_error"):
+            return [{"type": "done"}]
+        msg = event.get("result") or event.get("subtype") or "claude reported an error"
+        return [{"type": "error", "message": str(msg)[:300]}]
+    return []
+
+
+class Relay:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.state = State()
+        self.limiter = RateLimiter()
+        self.busy = threading.Lock()
+
+    def claude_path(self):
+        p = os.path.expanduser(self.cfg.get("claude") or "")
+        if p and os.path.exists(p):
+            return p
+        return shutil.which("claude") or p
+
+    def command(self, message, conversation, new):
+        # --tools limits what exists (read-only); --allowedTools pre-approves those
+        # so reads outside ~ (e.g. /etc/os-release) aren't refused by dontAsk.
+        args = [self.claude_path(), "-p", "--output-format", "stream-json", "--verbose",
+                "--include-partial-messages", "--tools", READ_ONLY_TOOLS,
+                "--allowedTools", READ_ONLY_TOOLS, "--permission-mode", "dontAsk",
+                "--append-system-prompt", SYSTEM_PROMPT]
+        args += ["--session-id", conversation] if new else ["--resume", conversation]
+        # "--" so a message starting with "-" can never be parsed as an option.
+        args += ["--", message]
+        return args
+
+
+def make_handler(relay):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"  # no chunked encoding: the device reads until close
+        server_version = "agentdeck-relay/" + VERSION
+
+        def log_message(self, fmt, *args):  # never log message content, only request lines
+            sys.stderr.write("%s %s\n" % (self.client_key(), fmt % args))
+
+        def client_key(self):
+            fwd = self.headers.get("X-Forwarded-For") if hasattr(self, "headers") and self.headers else None
+            return (fwd.split(",")[0].strip() if fwd else None) or self.client_address[0]
+
+        def send_json(self, code, obj=None):
+            data = b"" if obj is None else (json.dumps(obj) + "\n").encode()
+            self.send_response(code)
+            if obj is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def authorized(self):
+            client = self.client_key()
+            if relay.limiter.blocked(client):
+                self.send_json(429)
+                return False
+            header = self.headers.get("Authorization") or ""
+            expected = "Bearer " + relay.cfg["token"]
+            if not hmac.compare_digest(header.encode(), expected.encode()):
+                relay.limiter.failure(client)
+                self.send_json(401)
+                return False
+            return True
+
+        def do_GET(self):
+            if self.path.split("?")[0] == "/v1/health":
+                return self.send_json(200, {"ok": True, "version": VERSION})
+            self.send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path.split("?")[0] != "/v1/chat":
+                return self.send_json(404, {"error": "not found"})
+            if not self.authorized():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length <= 0:
+                return self.send_json(400, {"error": "empty body"})
+            if length > MAX_BODY_BYTES:
+                return self.send_json(413, {"error": "body too large"})
+            try:
+                body = json.loads(self.rfile.read(length))
+            except ValueError:
+                return self.send_json(400, {"error": "malformed JSON"})
+            if not isinstance(body, dict):
+                return self.send_json(400, {"error": "malformed JSON"})
+            message = body.get("message")
+            if not isinstance(message, str) or not message.strip():
+                return self.send_json(400, {"error": "message required"})
+            if len(message) > MAX_MESSAGE_CHARS:
+                return self.send_json(413, {"error": "message too long"})
+            conv = body.get("conversation")
+            new = conv is None
+            if new:
+                conv = str(uuid.uuid4())
+            elif not isinstance(conv, str) or not UUID_RE.match(conv) or not relay.state.known(conv):
+                return self.send_json(404, {"error": "unknown conversation"})
+            if not relay.busy.acquire(blocking=False):
+                return self.send_json(409, {"error": "busy"})
+            try:
+                self.stream(message, conv, new)
+            finally:
+                relay.busy.release()
+
+        def write_line(self, obj):
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+            self.wfile.flush()
+
+        def stream(self, message, conv, new):
+            env = dict(os.environ)
+            env.update(load_env_file())
+            env["AGENTDECK_DISABLE"] = "1"  # keep device chats out of the device's session list
+            cwd = os.path.expanduser(relay.cfg.get("cwd") or "~")
+            try:
+                proc = subprocess.Popen(relay.command(message, conv, new), cwd=cwd, env=env,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, start_new_session=True)
+            except OSError as e:
+                return self.send_json(500, {"error": "can't start claude: %s" % e})
+            if new:
+                relay.state.add(conv)
+
+            lines = queue.Queue()
+
+            def pump(stream, tag):
+                for raw in iter(stream.readline, b""):
+                    lines.put((tag, raw))
+                lines.put((tag, None))
+
+            stderr_tail = []
+            threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True).start()
+            threading.Thread(target=pump, args=(proc.stderr, "err"), daemon=True).start()
+
+            def kill():
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+            finished = False
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.write_line({"type": "start", "conversation": conv})
+                deadline = time.monotonic() + REPLY_TIMEOUT_S
+                last_write = time.monotonic()
+                open_streams = 2
+                while open_streams:
+                    if time.monotonic() > deadline:
+                        self.write_line({"type": "error", "message": "The reply took too long and was stopped."})
+                        finished = True
+                        break
+                    try:
+                        tag, raw = lines.get(timeout=1)
+                    except queue.Empty:
+                        if time.monotonic() - last_write > PING_EVERY_S:
+                            self.write_line({"type": "ping"})  # also detects a gone client
+                            last_write = time.monotonic()
+                        continue
+                    if raw is None:
+                        open_streams -= 1
+                        continue
+                    if tag == "err":
+                        stderr_tail = (stderr_tail + [raw.decode(errors="replace").strip()])[-5:]
+                        continue
+                    try:
+                        event = json.loads(raw)
+                    except ValueError:
+                        continue
+                    for out in translate(event):
+                        self.write_line(out)
+                        last_write = time.monotonic()
+                        if out["type"] in ("done", "error"):
+                            finished = True
+                if not finished:
+                    proc.wait(timeout=5)
+                    tail = " ".join(s for s in stderr_tail if s)[:300]
+                    self.write_line({"type": "error", "message": tail or "claude exited without an answer"})
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass  # the device went away (or pressed stop)
+            finally:
+                if proc.poll() is None:
+                    kill()
+
+    return Handler
+
+
+def serve(cfg):
+    relay = Relay(cfg)
+    server = ThreadingHTTPServer(("127.0.0.1", int(cfg.get("port", 8788))), make_handler(relay))
+    server.daemon_threads = True
+    sys.stderr.write("agentdeck-relay %s listening on 127.0.0.1:%s\n" % (VERSION, server.server_address[1]))
+    server.serve_forever()
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    cmd = argv[0] if argv else "serve"
+    if cmd == "init":
+        cfg = load_config(create=True)
+        print("relay config: %s (port %s)" % (os.path.join(config_dir(), "config.json"), cfg["port"]))
+        return 0
+    if cmd == "token":
+        print(load_config()["token"])
+        return 0
+    if cmd == "serve":
+        serve(load_config())
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

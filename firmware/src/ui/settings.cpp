@@ -25,6 +25,7 @@ enum Item : uint8_t {
   kTimeout,
   kTimezone,
   kNetworks,
+  kChat,
   kToken,
   kLegacy,
   kInfo,
@@ -35,7 +36,7 @@ enum Item : uint8_t {
 };
 static const char* const kItemNames[kItemCount] = {
     "Volume",        "Quiet hours", "Brightness",  "Screen timeout", "Time zone", "Wi-Fi networks",
-    "Pairing token", "Legacy /status", "Device info", "Firmware",     "Reboot",    "Factory reset"};
+    "Chat server",   "Pairing token", "Legacy /status", "Device info", "Firmware",     "Reboot",    "Factory reset"};
 
 enum class Page : uint8_t { Main, Networks, Info, Confirm };
 
@@ -243,6 +244,18 @@ static void renderMain() {
         break;
       }
       case kNetworks: snprintf(buf, sizeof(buf), "%u saved", c.wifiCount); break;
+      case kChat: {
+        // Show just the host of the relay URL.
+        const char* u = c.relayUrl;
+        if (!u[0]) {
+          v = "Off";
+          break;
+        }
+        const char* h = strstr(u, "://");
+        h = h ? h + 3 : u;
+        snprintf(buf, sizeof(buf), "%.*s", (int)strcspn(h, "/:"), h);
+        break;
+      }
       case kToken: v = c.token; break;
       case kLegacy: v = c.legacyStatusEnabled ? "On" : "Off"; break;
       case kInfo: v = LV_SYMBOL_RIGHT; break;
@@ -383,6 +396,38 @@ static void editQuietHours() {
 
 static uint32_t rand32() { return esp_random(); }
 
+// Chat server: URL, then token (both editable; an empty URL turns chat off).
+static void editChatServer() {
+  const char* cur = cfg().relayUrl[0] ? cfg().relayUrl : "https://";
+  textentry::open("Chat server URL", "e.g. https://server.tailnet.ts.net  (empty: chat off)", cur, false,
+                  core::kRelayUrlLen - 1, [](bool ok, const char* url) {
+                    if (!ok) return;
+                    if (!url[0] || !strcmp(url, "https://")) {
+                      cfg().relayUrl[0] = 0;
+                      cfg().relayToken[0] = 0;
+                      changed();
+                      return;
+                    }
+                    if (!core::validRelayUrl(url)) {
+                      ui::toast("URL must start with https:// or http://");
+                      return;
+                    }
+                    static char s_url[core::kRelayUrlLen];
+                    snprintf(s_url, sizeof(s_url), "%s", url);
+                    textentry::open("Chat server token", "The relay token from the server's config.", cfg().relayToken,
+                                    true, core::kRelayTokenLen - 1, [](bool ok2, const char* tok) {
+                                      if (!ok2) return;
+                                      if (!core::validRelayToken(tok)) {
+                                        ui::toast("Token can't contain spaces");
+                                        return;
+                                      }
+                                      snprintf(cfg().relayUrl, sizeof(cfg().relayUrl), "%s", s_url);
+                                      snprintf(cfg().relayToken, sizeof(cfg().relayToken), "%s", tok);
+                                      changed();
+                                    });
+                  });
+}
+
 static void activate() {
   switch (s_sel) {
     case kVolume:
@@ -393,6 +438,7 @@ static void activate() {
       adjust(+1);
       break;
     case kQuiet: editQuietHours(); break;
+    case kChat: editChatServer(); break;
     case kNetworks:
       s_netSel = 0;
       showPage(Page::Networks);

@@ -11,6 +11,7 @@
 #include "board/board.h"
 #include "board/display.h"
 #include "input/input.h"
+#include "net/relay_client.h"
 #include "net/wifi_manager.h"
 #include "storage/config_store.h"
 #include "storage/logger.h"
@@ -47,6 +48,7 @@ void setup() {
   board::setBacklight(app::config().brightness);
 
   wifi_manager::begin();
+  relay::begin();
   api::begin();
   logger::printf("[boot] ready in %lu ms, heap %u\n", millis() - t0, (unsigned)ESP.getFreeHeap());
 }

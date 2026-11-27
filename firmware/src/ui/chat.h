@@ -1,0 +1,23 @@
+// Chat screen (M5b): type a question on the keyboard, the reply streams in
+// from the relay on the home server. UI task only.
+//   Enter: send   Backspace on empty: back   Trackball up/down: scroll
+//   Trackball press: stop the reply   "/new": start a new conversation
+#pragma once
+#include <lvgl.h>
+
+#include <functional>
+
+#include "widgets.h"
+
+namespace ui::chat {
+
+void build(lv_obj_t* scr);
+void open(std::function<void()> onExit);
+bool active();
+void input(int key, const Nav& nav, uint32_t now);
+
+// Drain relay events into the transcript. Call every loop, even when the
+// chat screen is hidden, so replies are never lost.
+void poll(uint32_t now);
+
+}  // namespace ui::chat

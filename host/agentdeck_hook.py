@@ -465,6 +465,10 @@ def cmd_check(cfg):
 def run_hook(stdin=None, stdout=None):
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
+    # Set by the chat relay for its own claude processes, so device chats don't
+    # show up as sessions on the device. No output = no decision.
+    if os.environ.get("AGENTDECK_DISABLE") == "1":
+        return 0
     try:
         event = json.loads(stdin.read() or "{}")
     except ValueError:
