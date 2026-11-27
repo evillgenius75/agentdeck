@@ -307,7 +307,8 @@ static void renderInfo() {
 
 void render(uint32_t now) {
   if (!active()) return;
-  if (s_dirty && now - s_changedMs >= kSaveDelayMs) saveNow();
+  // s_changedMs comes from millis() during input, so it can be ahead of now.
+  if (s_dirty && (int32_t)(now - s_changedMs) >= (int32_t)kSaveDelayMs) saveNow();
   switch (s_page) {
     case Page::Main: renderMain(); break;
     case Page::Networks: renderNetworks(); break;

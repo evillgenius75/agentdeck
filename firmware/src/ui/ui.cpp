@@ -366,7 +366,9 @@ static void renderCards(uint32_t now) {
     snprintf(buf, sizeof(buf), "%s  %s", stale ? "stale" : core::stateName(s.state), dur);
     lv_obj_set_style_text_color(c.right, col, 0);
     setText(c.right, buf);
-    setText(c.detail, core::cardDetail(s));
+    char line[core::kHostLen + 220];
+    core::cardLine(s, line, sizeof(line));
+    setText(c.detail, line);
   }
 }
 

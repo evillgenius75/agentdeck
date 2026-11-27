@@ -392,6 +392,24 @@ static void test_card_detail_and_elapsed() {
   TEST_ASSERT_EQUAL_STRING("Bash", cardDetail(*s.find("a")));
 }
 
+static void test_card_line_shows_host() {
+  Session x{};
+  char buf[260];
+  strcpy(x.lastTool, "Bash");
+  cardLine(x, buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_STRING("Bash", buf);                 // no host: detail only
+  strcpy(x.host, "ejv-p1g4");
+  cardLine(x, buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_STRING("ejv-p1g4 | Bash", buf);
+  x.lastTool[0] = 0;
+  cardLine(x, buf, sizeof(buf));
+  TEST_ASSERT_EQUAL_STRING("ejv-p1g4", buf);             // no detail yet: host only
+  char small[6];
+  strcpy(x.lastTool, "Bash");
+  cardLine(x, small, sizeof(small));
+  TEST_ASSERT_EQUAL_STRING("ejv-p", small);              // truncates safely
+}
+
 static Alert track(AlertTracker& t, SessionStore& s, uint32_t now) {
   const Session* p[kMaxSessions];
   size_t n = s.sorted(p, kMaxSessions);
@@ -675,6 +693,7 @@ int main() {
   RUN_TEST(test_format_duration);
   RUN_TEST(test_short_id);
   RUN_TEST(test_card_detail_and_elapsed);
+  RUN_TEST(test_card_line_shows_host);
   RUN_TEST(test_session_start_creates_idle);
   RUN_TEST(test_prompt_submit_working_resets_timer);
   RUN_TEST(test_tool_use_sets_last_tool_and_history);

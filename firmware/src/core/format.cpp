@@ -29,6 +29,14 @@ const char* cardDetail(const Session& s) {
   return s.lastMessage;
 }
 
+void cardLine(const Session& s, char* out, size_t outLen) {
+  if (!outLen) return;
+  const char* d = cardDetail(s);
+  // ASCII separator: the built-in fonts have no middle dot.
+  if (s.host[0] && d[0]) snprintf(out, outLen, "%s | %s", s.host, d);
+  else snprintf(out, outLen, "%s", s.host[0] ? s.host : d);
+}
+
 uint32_t cardElapsedMs(const Session& s, uint32_t nowMs) {
   if (s.state == State::Done) return s.stateSinceMs - s.runStartMs;
   return nowMs - s.stateSinceMs;

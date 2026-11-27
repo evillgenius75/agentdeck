@@ -124,4 +124,23 @@ void flush() {
   appendRolling(kPath, s_out, len);
 }
 
+bool tailToSerial(size_t bytes) {
+  flush();
+  if (sdcard::status() != sdcard::Status::Ok) return false;
+  bool ok = false;
+  xSemaphoreTake(board::spiMutex(), portMAX_DELAY);
+  if (File f = SD.open(kPath, FILE_READ)) {
+    size_t size = f.size();
+    f.seek(size > bytes ? size - bytes : 0);
+    uint8_t buf[256];
+    int n;
+    while ((n = f.read(buf, sizeof(buf))) > 0) Serial.write(buf, n);
+    f.close();
+    ok = true;
+  }
+  xSemaphoreGive(board::spiMutex());
+  Serial.println();
+  return ok;
+}
+
 }  // namespace logger

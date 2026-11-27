@@ -268,7 +268,10 @@ void render(uint32_t now) {
     case Step::List:
       break;
     case Step::Connecting: {
-      snprintf(buf, sizeof(buf), "Joining \"%s\"...  %lus", s_ssid, (unsigned long)((now - s_connectStart) / 1000));
+      // s_connectStart is set while handling input, after the loop read `now`,
+      // so it can be a few ms ahead: clamp instead of letting it wrap around.
+      uint32_t elapsed = (int32_t)(now - s_connectStart) > 0 ? now - s_connectStart : 0;
+      snprintf(buf, sizeof(buf), "Joining \"%s\"...  %lus", s_ssid, (unsigned long)(elapsed / 1000));
       setText(s_status, buf);
       auto st = wifi_manager::state();
       if (st == wifi_manager::State::Connected && wifi_manager::ssid() == s_ssid) {
@@ -278,13 +281,13 @@ void render(uint32_t now) {
         lv_label_set_text(s_body, buf);
         setStep(Step::Done);
         logger::printf("[wizard] connected to \"%s\"", s_ssid);
-      } else if (now - s_connectStart > 1500 && st != wifi_manager::State::Connecting) {
+      } else if (elapsed > 1500 && st != wifi_manager::State::Connecting) {
         const char* why = wifi_manager::lastFailure();
         snprintf(buf, sizeof(buf), "\"%s\": %s.\n\nThe network is saved; the device keeps retrying in the background.",
                  s_ssid, why[0] ? why : "failed");
         lv_label_set_text(s_body, buf);
         setStep(Step::Failed);
-      } else if (now - s_connectStart > kConnectTimeoutMs) {
+      } else if (elapsed > kConnectTimeoutMs) {
         snprintf(buf, sizeof(buf), "\"%s\": timed out.", s_ssid);
         lv_label_set_text(s_body, buf);
         setStep(Step::Failed);

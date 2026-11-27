@@ -6,6 +6,7 @@
 #include "../api/server.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
+#include "../storage/logger.h"
 #include "../ui/ui.h"
 #include "alerts.h"
 #include "state.h"
@@ -87,6 +88,13 @@ static void handle(const String& raw) {
     } else {
       out["error"] = "kind must be waiting, approval, done or error";
     }
+  } else if (strcmp(cmd, "log") == 0) {
+    // {"cmd":"log","bytes":N}: print the end of the live SD log, then reply.
+    size_t bytes = in["bytes"] | 8192;
+    if (bytes > 65536) bytes = 65536;
+    Serial.println("----- log tail -----");
+    out["ok"] = logger::tailToSerial(bytes);
+    Serial.println("----- end -----");
   } else if (strcmp(cmd, "set") == 0) {
     // Test hook (M3) until the M5 settings screen: volume / quiet hours /
     // brightness / screen timeout. Saved to SD + NVS.

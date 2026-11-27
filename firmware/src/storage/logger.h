@@ -23,4 +23,8 @@ void flush();
 // when it would exceed kMaxFileBytes. UI task only. Returns false on error.
 bool appendRolling(const char* path, const char* data, size_t len);
 
+// Print the last `bytes` of the live log file to Serial (flushes first).
+// UI task only. Returns false if the card or file isn't available.
+bool tailToSerial(size_t bytes);
+
 }  // namespace logger

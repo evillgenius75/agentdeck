@@ -17,6 +17,10 @@ void shortId(const char* id, char* out, size_t cap);
 // tool, falling back to the message. Returns "" if neither is set.
 const char* cardDetail(const Session& s);
 
+// Second line of a session card: "<host> | <detail>", or just one of them.
+// The host tells sessions from different machines apart (both may be "~").
+void cardLine(const Session& s, char* out, size_t outLen);
+
 // Elapsed value shown on a card: run time for done sessions, otherwise time
 // in the current state.
 uint32_t cardElapsedMs(const Session& s, uint32_t nowMs);
