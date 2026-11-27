@@ -48,6 +48,7 @@ struct Approval {
   uint32_t timeoutMs;
   Decision decision;
   uint32_t decidedMs;
+  uint8_t via;           // DecidedVia, set by the device UI when allowed/denied there
   bool logged;           // decision written to the SD log
 
   uint32_t remainingMs(uint32_t nowMs) const {
@@ -114,5 +115,28 @@ class ApprovalQueue {
 };
 
 uint32_t clampApprovalTimeout(int64_t timeoutS);
+
+// FR-6.1 (touch): Allow needs the on-screen button held for kHoldToApproveMs,
+// never a tap. The hold must start at least kKeyGuardMs after the modal became
+// visible, so a finger already on the screen when it appears never counts.
+constexpr uint32_t kHoldToApproveMs = 1000;
+
+enum class DecidedVia : uint8_t { None, Key, Touch };
+inline const char* viaName(DecidedVia v) { return v == DecidedVia::Key ? "key" : v == DecidedVia::Touch ? "touch" : nullptr; }
+
+class HoldToApprove {
+ public:
+  void reset(uint32_t modalShownMs);  // a new approval became visible
+  void press(uint32_t now);           // finger went down on Allow
+  void release();                     // finger lifted or slid off
+  bool tick(uint32_t now);            // true exactly once, when the hold completes
+  bool holding() const { return holding_; }
+  uint8_t progressPercent(uint32_t now) const;  // 0..100, 0 when not holding
+
+ private:
+  uint32_t shown_ = 0;
+  uint32_t start_ = 0;
+  bool holding_ = false;
+};
 
 }  // namespace core

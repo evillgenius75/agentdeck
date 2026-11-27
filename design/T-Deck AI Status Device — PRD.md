@@ -189,11 +189,12 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 - FR-4.1 **Status bar** (always visible, 20 px): time, Wi-Fi signal, battery %, count of sessions needing attention.
 - FR-4.2 **Home** (default): list of session cards sorted by urgency (approval, waiting, error, working, done, idle). Each card: state icon + colour, project name, state word, elapsed time, last tool or message on a second line. Spinner animation on working cards.
 - FR-4.3 **Session detail**: opened by selecting a card. Shows host, session id (short), full last message, last 5 tools with timestamps, run time.
-- FR-4.4 **Approval modal**: covers the screen whenever an approval is pending, over any other screen. Shows project, tool name, a summary line (e.g. the shell command or file path), scrollable detail, a countdown, and "Y allow · N deny". Multiple pending approvals queue oldest first, with a "1 of 3" counter.
+- FR-4.4 **Approval modal**: covers the screen whenever an approval is pending, over any other screen. Shows project, tool name, a summary line (e.g. the shell command or file path), scrollable detail, a countdown, and Allow / Deny buttons labelled with their keys ("Y / hold: allow", "N / tap: deny"). Multiple pending approvals queue oldest first, with a "1 of 3" counter.
 - FR-4.5 **Idle screen**: when there are no sessions, show clock, date, IP address and `agentdeck.local`.
 - FR-4.6 **Settings**: volume (off, low, medium, high), quiet hours, brightness, screen timeout, show pairing token, saved networks, legacy endpoint on/off, firmware version, reboot.
 - FR-4.7 **Setup wizard**: runs at first boot or when no network connects. Steps: scan and choose Wi-Fi, type password, connect, then show the pairing token and URL.
 - FR-4.8 **Toasts**: short banners for "Session done", "Wi-Fi lost", "SD card error", auto-dismiss after 3 s.
+- FR-4.9 **Touch** (added in M5c): the GT911 touchscreen works alongside the keyboard and trackball. Swipe scrolls lists, the chat and the approval detail; a tap does what Enter does on that row (open a card, choose a setting or network, finish the wizard); a tap on the detail screen goes back; a tap on the chat transcript stops a reply. The touch that wakes the screen does nothing else. Destructive confirmations (factory reset, forget network) still need the Y key.
 
 ### FR-5 Alerts
 
@@ -205,10 +206,10 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 
 ### FR-6 Approvals
 
-- FR-6.1 Y approves and N denies the front approval. The device must ignore Y/N if the modal has been visible for under 500 ms, to stop an accidental keypress.
+- FR-6.1 Y approves and N denies the front approval. On the touchscreen, tapping Deny denies, and holding Allow for 1 s approves (a progress fill shows the hold; letting go early cancels). The device must ignore Y/N, Deny taps and the start of an Allow hold if the modal has been visible for under 500 ms, so a keypress or a finger already on the screen when it appears can't decide it.
 - FR-6.2 Must expire an approval after its `timeout_s` (default 60 s) and report `expired`.
-- FR-6.3 Must never approve anything without a keypress. There is no "always allow" on the device in v1.
-- FR-6.4 Must log each decision (time, project, tool, summary, decision) to the SD card.
+- FR-6.3 Must never approve anything without a deliberate physical action: the Y key or a 1 s hold on the Allow button. A tap never approves. There is no "always allow" on the device in v1.
+- FR-6.4 Must log each decision (time, project, tool, summary, decision, and `via`: key or touch) to the SD card.
 
 ### FR-7 Input
 
@@ -286,7 +287,7 @@ One small host-side program, `agentdeck-hook`, connects Claude Code to the devic
 | NFR-10 | Power | On battery with screen timeout 60 s: at least 8 h of normal use. Screen dims to 30% after 30 s idle. | Battery run-down test |
 | NFR-11 | Code quality | Firmware builds with no warnings at `-Wall`; core logic (session store, API parsing, config) is free of Arduino and hardware calls so it runs in native unit tests. | CI build |
 
-On security: v1 uses plain HTTP on a trusted home LAN. The token stops casual or accidental requests, not a determined attacker on the same network. That is acceptable because the API has no way to submit a decision: approvals are only decided by a physical keypress (FR-6.3). The worst case is fake status cards or a spoofed approval prompt.
+On security: v1 uses plain HTTP on a trusted home LAN. The token stops casual or accidental requests, not a determined attacker on the same network. That is acceptable because the API has no way to submit a decision: approvals are only decided by a deliberate physical action on the device (FR-6.3). The worst case is fake status cards or a spoofed approval prompt.
 
 ## Milestones and build plan
 

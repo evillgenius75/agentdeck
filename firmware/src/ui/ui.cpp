@@ -15,6 +15,7 @@
 #include "../board/board.h"
 #include "../core/format.h"
 #include "../input/input.h"
+#include "../input/touch.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
 #include "../storage/logger.h"
@@ -74,6 +75,8 @@ static bool s_apprActive = false;
 static size_t s_apprCount = 0;
 static uint32_t s_apprVersion = UINT32_MAX;
 static uint32_t s_modalShownMs = 0;  // FR-6.1 guard starts when it becomes visible
+static core::HoldToApprove s_hold;   // touch: Allow needs a 1 s hold (never a tap)
+static bool s_touchSwallow = false;  // FR-7.3: the touch that woke the screen does nothing else
 
 // ---- widgets ---------------------------------------------------------------
 struct Card {
@@ -86,6 +89,7 @@ static lv_obj_t *s_idleClock, *s_idleDate, *s_idleNet, *s_idleHint;
 static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
 static lv_obj_t* s_toast;
 static lv_obj_t* s_flash;
+static lv_obj_t *s_mAllow, *s_mAllowFill, *s_mDeny;
 static lv_obj_t *s_modal, *s_mHead, *s_mTime, *s_mProject, *s_mBody, *s_mSummary, *s_mDetail, *s_mFoot;
 
 // ---- helpers ---------------------------------------------------------------
@@ -120,6 +124,10 @@ static void buildBar(lv_obj_t* scr) {
   lv_obj_align(s_barMute, LV_ALIGN_RIGHT_MID, -98, 0);
 }
 
+static void openDetail();
+static void goHome();
+static void decideFront(bool allow, core::DecidedVia via, uint32_t now);
+
 static void buildCard(Card& c) {
   c.root = lv_obj_create(s_list);
   lv_obj_remove_style_all(c.root);
@@ -133,7 +141,12 @@ static void buildCard(Card& c) {
   lv_obj_set_style_outline_width(c.root, 0, 0);
   lv_obj_set_style_outline_pad(c.root, 0, 0);
   lv_obj_remove_flag(c.root, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_remove_flag(c.root, LV_OBJ_FLAG_CLICKABLE);
+  onTap(c.root, [](int i) {  // tap a card: select it and open its detail
+    if (i >= (int)s_n) return;
+    s_sel = i;
+    core::copyStr(s_selId, sizeof(s_selId), s_snap[i].id);
+    openDetail();
+  }, (int)(&c - s_cards));
 
   c.icon = label(c.root, &lv_font_montserrat_16, theme::kGrey);
   lv_obj_align(c.icon, LV_ALIGN_LEFT_MID, 10, 0);
@@ -189,6 +202,7 @@ static void buildIdle(lv_obj_t* scr) {
 
 static void buildDetail(lv_obj_t* scr) {
   s_detail = scrollPanel(scr);
+  onTap(s_detail, [](int) { goHome(); });
   s_dTitle = wrapLabel(s_detail, &lv_font_montserrat_20, theme::kText);
   s_dState = wrapLabel(s_detail, &lv_font_montserrat_14, theme::kText);
   s_dMeta = wrapLabel(s_detail, &lv_font_montserrat_12, theme::kMuted);
@@ -235,12 +249,46 @@ static void buildModal(lv_obj_t* scr) {
   lv_obj_align(foot, LV_ALIGN_BOTTOM_MID, 0, 0);
   lv_obj_set_style_bg_color(foot, lv_color_hex(theme::kCard), 0);
   lv_obj_set_style_bg_opa(foot, LV_OPA_COVER, 0);
-  lv_obj_t* yes = label(foot, &lv_font_montserrat_20, theme::kGreen);
-  lv_label_set_text(yes, "Y  allow");
-  lv_obj_align(yes, LV_ALIGN_CENTER, -70, 0);
-  lv_obj_t* no = label(foot, &lv_font_montserrat_20, theme::kRed);
-  lv_label_set_text(no, "N  deny");
-  lv_obj_align(no, LV_ALIGN_CENTER, 70, 0);
+  // Allow: Y key, or hold this button for 1 s (a green fill shows progress).
+  s_mAllow = lv_obj_create(foot);
+  lv_obj_remove_style_all(s_mAllow);
+  lv_obj_set_size(s_mAllow, kW / 2 - 6, 30);
+  lv_obj_align(s_mAllow, LV_ALIGN_LEFT_MID, 4, 0);
+  lv_obj_set_style_radius(s_mAllow, 6, 0);
+  lv_obj_set_style_border_color(s_mAllow, lv_color_hex(theme::kGreen), 0);
+  lv_obj_set_style_border_width(s_mAllow, 1, 0);
+  lv_obj_set_style_clip_corner(s_mAllow, true, 0);
+  lv_obj_remove_flag(s_mAllow, LV_OBJ_FLAG_SCROLLABLE);
+  s_mAllowFill = lv_obj_create(s_mAllow);
+  lv_obj_remove_style_all(s_mAllowFill);
+  lv_obj_set_size(s_mAllowFill, 0, lv_pct(100));
+  lv_obj_set_style_bg_color(s_mAllowFill, lv_color_hex(theme::kGreen), 0);
+  lv_obj_set_style_bg_opa(s_mAllowFill, LV_OPA_50, 0);
+  lv_obj_remove_flag(s_mAllowFill, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_t* yes = label(s_mAllow, &lv_font_montserrat_14, theme::kGreen);
+  lv_label_set_text(yes, "Y  /  hold: allow");
+  lv_obj_center(yes);
+  lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.press(millis()); }, LV_EVENT_PRESSED, nullptr);
+  lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.release(); }, LV_EVENT_RELEASED, nullptr);
+  lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.release(); }, LV_EVENT_PRESS_LOST, nullptr);
+
+  // Deny: N key, or tap (failing safe, so a tap is enough).
+  s_mDeny = lv_obj_create(foot);
+  lv_obj_remove_style_all(s_mDeny);
+  lv_obj_set_size(s_mDeny, kW / 2 - 6, 30);
+  lv_obj_align(s_mDeny, LV_ALIGN_RIGHT_MID, -4, 0);
+  lv_obj_set_style_radius(s_mDeny, 6, 0);
+  lv_obj_set_style_border_color(s_mDeny, lv_color_hex(theme::kRed), 0);
+  lv_obj_set_style_border_width(s_mDeny, 1, 0);
+  lv_obj_remove_flag(s_mDeny, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t* no = label(s_mDeny, &lv_font_montserrat_14, theme::kRed);
+  lv_label_set_text(no, "N  /  tap: deny");
+  lv_obj_center(no);
+  onTap(s_mDeny, [](int) {
+    uint32_t now = millis();
+    if ((int32_t)(now - s_modalShownMs) < (int32_t)core::kKeyGuardMs) return;  // FR-6.1 guard
+    decideFront(false, core::DecidedVia::Touch, now);
+  });
   s_mFoot = foot;
   lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
 }
@@ -467,9 +515,11 @@ static bool refreshApproval(uint32_t now) {
   });
   if (changed && s_apprActive) {
     s_modalShownMs = now;
+    s_hold.reset(now);
     lv_obj_scroll_to_y(s_mBody, 0, LV_ANIM_OFF);
     logger::printf("[approval] showing %s %s: %s\n", s_appr.id, s_appr.tool, s_appr.summary);
   }
+  if (!s_apprActive) s_hold.release();
   show(s_modal, s_apprActive);
   return changed;
 }
@@ -635,19 +685,63 @@ static void modalInput(int k, const input::Trackball& tb, uint32_t now) {
     logger::printf("[approval] %c ignored (guard)\n", c);
     return;
   }
-  bool allow = c == 'y';
+  decideFront(c == 'y', core::DecidedVia::Key, now);
+}
+
+// The single place a decision is made from the device (FR-6): a Y/N key, a
+// tap on Deny, or a completed 1 s hold on Allow.
+static void decideFront(bool allow, core::DecidedVia via, uint32_t now) {
+  (void)now;
   char id[core::kApprovalIdLen];
   memcpy(id, s_appr.id, sizeof(id));
   char tool[core::kToolLen];
   memcpy(tool, s_appr.tool, sizeof(tool));
-  if (approvals::decide(id, allow)) {
+  s_hold.release();
+  if (approvals::decide(id, allow, via)) {
     char buf[64];
     snprintf(buf, sizeof(buf), allow ? LV_SYMBOL_OK " Allowed %s" : LV_SYMBOL_CLOSE " Denied %s", tool);
     toast(buf);
+    logger::printf("[approval] %s %s via %s", allow ? "allowed" : "denied", id, core::viaName(via));
   } else {
     toast("That request already ended");
   }
   s_pending = true;
+}
+
+// Every loop: advance a touch hold on Allow and draw its progress.
+static void tickHold(uint32_t now) {
+  if (!s_apprActive) return;
+  lv_obj_set_width(s_mAllowFill, lv_pct(s_hold.progressPercent(now)));
+  if (s_hold.tick(now)) decideFront(true, core::DecidedVia::Touch, now);
+}
+
+// LVGL pointer input from the GT911. Also applies the wake rule (FR-7.3) and
+// counts touch as activity for the screen timeout.
+static void touchRead(lv_indev_t*, lv_indev_data_t* d) {
+  static int16_t lastX = 0, lastY = 0;
+  int16_t x, y;
+  bool down = input::touch::read(x, y);
+  uint32_t now = millis();
+  if (down) {
+    lastX = x;
+    lastY = y;
+    if (s_screen == core::Screen::Off && !s_touchSwallow) {
+      s_boost = false;
+      wake(now);
+      s_touchSwallow = true;  // until the finger lifts
+      s_modalShownMs = now;   // the modal only became visible now
+      s_hold.reset(now);
+    } else if (!s_touchSwallow) {
+      stopFlash();
+      s_lastActivity = now;
+      if (s_screen == core::Screen::Dim) power(now);
+    }
+  } else {
+    s_touchSwallow = false;
+  }
+  d->point.x = lastX;
+  d->point.y = lastY;
+  d->state = down && !s_touchSwallow ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
 static void handleInput(uint32_t now) {
@@ -774,6 +868,11 @@ static void openWizard() {
 void begin(TDeckDisplay& tft, const char* configSource) {
   s_cfgSource = configSource;
   port::begin(tft);
+  if (input::touch::present()) {
+    lv_indev_t* ind = lv_indev_create();
+    lv_indev_set_type(ind, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(ind, touchRead);
+  }
   lv_obj_t* scr = lv_screen_active();
   lv_obj_remove_style_all(scr);
   lv_obj_set_style_bg_color(scr, lv_color_hex(theme::kBg), 0);
@@ -826,6 +925,7 @@ void loop() {
     render(now);
     refreshApproval(now);
   }
+  tickHold(now);
   wizard::render(now);
   settings::render(now);
   chat::poll(now);

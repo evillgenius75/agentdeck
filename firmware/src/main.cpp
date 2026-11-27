@@ -11,6 +11,7 @@
 #include "board/board.h"
 #include "board/display.h"
 #include "input/input.h"
+#include "input/touch.h"
 #include "net/relay_client.h"
 #include "net/wifi_manager.h"
 #include "storage/config_store.h"
@@ -40,6 +41,7 @@ void setup() {
                 app::config().hostname, (unsigned)app::config().wifiCount);
 
   input::begin();
+  input::touch::begin();
   board::sleepRadioAndGps();
   audio::begin();
   alerts::begin();

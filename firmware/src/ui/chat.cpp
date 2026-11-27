@@ -37,6 +37,12 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_pad_row(s_log, 6, 0);
   lv_obj_set_scroll_dir(s_log, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(s_log, LV_SCROLLBAR_MODE_ACTIVE);
+  onTap(s_log, [](int) {  // tap the transcript while a reply streams: stop it
+    if (relay::busy()) {
+      relay::cancel();
+      toast("Stopping...");
+    }
+  });
 
   lv_obj_t* bar = lv_obj_create(s_root);
   lv_obj_remove_style_all(bar);

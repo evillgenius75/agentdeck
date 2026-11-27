@@ -72,6 +72,8 @@ static Row s_netRows[core::kMaxNetworks + 1];
 static Page s_page = Page::Main;
 static Page s_confirmReturn = Page::Main;
 static int s_sel = 0, s_netSel = 0;
+static void renderMain();
+static void renderNetworks();
 static bool s_dirty = false;
 static uint32_t s_changedMs = 0;
 static const char* s_cfgSource = "";
@@ -176,16 +178,28 @@ void build(lv_obj_t* scr, const char* configSource) {
     lv_obj_set_width(s_rows[i].right, 170);
     lv_obj_set_style_text_align(s_rows[i].right, LV_TEXT_ALIGN_RIGHT, 0);
     lv_label_set_long_mode(s_rows[i].right, LV_LABEL_LONG_DOT);
+    onTap(s_rows[i].root, [](int idx) {  // tap = select the row + Enter
+      s_sel = idx;
+      renderMain();
+      input('\r', Nav{0, 0, false}, millis());
+    }, i);
   }
 
   s_netPage = listPage(scr, LV_SYMBOL_WIFI " Wi-Fi networks", "Press: forget / add   Backspace: back", &s_netList);
-  for (auto& r : s_netRows) {
+  for (int i = 0; i < (int)(sizeof(s_netRows) / sizeof(s_netRows[0])); i++) {
+    Row& r = s_netRows[i];
     r = makeRow(s_netList, 28);
     lv_obj_set_width(r.left, 220);
     lv_label_set_long_mode(r.left, LV_LABEL_LONG_DOT);
+    onTap(r.root, [](int idx) {
+      s_netSel = idx;
+      renderNetworks();
+      input('\r', Nav{0, 0, false}, millis());
+    }, i);
   }
 
   s_info = scrollPanel(scr);
+  onTap(s_info, [](int) { input('\r', Nav{0, 0, false}, millis()); });  // tap: back
   lv_obj_t* it = wrapLabel(s_info, &lv_font_montserrat_16, theme::kText);
   lv_label_set_text(it, LV_SYMBOL_LIST " Device info");
   s_infoBody = wrapLabel(s_info, &lv_font_montserrat_14, theme::kText);

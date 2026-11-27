@@ -23,6 +23,7 @@ static wifi_manager::ScanResult s_found[kMaxShown];
 static size_t s_foundCount = 0;
 static int s_sel = 0;
 static Step s_step = Step::Scanning;
+static void renderList();
 static char s_ssid[core::kSsidLen];
 static uint32_t s_connectStart = 0;
 static std::function<void()> s_onExit;
@@ -31,6 +32,10 @@ static size_t rowCount() { return s_foundCount + 2; }
 
 void build(lv_obj_t* scr) {
   s_root = panel(scr);
+  // Tap on the result screen = Enter (Done: finish, Failed: retype password).
+  onTap(s_root, [](int) {
+    if (s_step == Step::Done || s_step == Step::Failed) input('\r', Nav{0, 0, false}, millis());
+  });
   lv_obj_set_style_bg_color(s_root, lv_color_hex(theme::kBg), 0);
   lv_obj_set_style_bg_opa(s_root, LV_OPA_COVER, 0);
   lv_obj_remove_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
@@ -57,10 +62,17 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_pad_ver(s_list, 3, 0);
   lv_obj_set_style_pad_row(s_list, 4, 0);
   lv_obj_set_scroll_dir(s_list, LV_DIR_VER);
-  for (auto& r : s_rows) {
+  for (int i = 0; i < (int)(sizeof(s_rows) / sizeof(s_rows[0])); i++) {
+    Row& r = s_rows[i];
     r = makeRow(s_list, 28);
     lv_obj_set_width(r.left, 200);
     lv_label_set_long_mode(r.left, LV_LABEL_LONG_DOT);
+    onTap(r.root, [](int idx) {  // tap = select the row + Enter
+      if (s_step != Step::List) return;
+      s_sel = idx;
+      renderList();
+      input('\r', Nav{0, 0, false}, millis());
+    }, i);
   }
 
   s_body = label(s_root, &lv_font_montserrat_14, theme::kText);

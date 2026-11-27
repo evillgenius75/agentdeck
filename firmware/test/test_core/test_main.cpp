@@ -3,6 +3,7 @@
 #include <unity.h>
 
 #include "core/api.h"
+#include "core/approvals.h"
 #include "core/chunked.h"
 #include "core/config.h"
 #include <string>
@@ -673,6 +674,39 @@ static void test_chunked_errors() {
   TEST_ASSERT_FALSE(f.error());
 }
 
+static void test_hold_to_approve() {
+  HoldToApprove h;
+  h.reset(10000);
+  h.press(10200);                        // inside the 500 ms guard: ignored
+  TEST_ASSERT_FALSE(h.holding());
+  TEST_ASSERT_FALSE(h.tick(12000));      // still nothing, even much later
+  h.press(10600);                        // a new press after the guard
+  TEST_ASSERT_TRUE(h.holding());
+  TEST_ASSERT_EQUAL_UINT8(50, h.progressPercent(11100));
+  TEST_ASSERT_FALSE(h.tick(11599));
+  TEST_ASSERT_TRUE(h.tick(11600));       // exactly 1 s
+  TEST_ASSERT_FALSE(h.tick(11700));      // fires once
+  TEST_ASSERT_FALSE(h.holding());
+}
+
+static void test_hold_released_early_or_reset() {
+  HoldToApprove h;
+  h.reset(0);
+  h.press(1000);
+  h.release();                           // let go at any point: cancelled
+  TEST_ASSERT_FALSE(h.tick(5000));
+  TEST_ASSERT_EQUAL_UINT8(0, h.progressPercent(5000));
+  h.press(6000);
+  h.reset(6500);                         // a different approval appeared mid-hold
+  TEST_ASSERT_FALSE(h.holding());
+  TEST_ASSERT_FALSE(h.tick(8000));       // the finger still down doesn't count
+  h.press(6700);                         // a fresh press inside the new guard
+  TEST_ASSERT_FALSE(h.holding());
+  h.reset(100);
+  h.press(50);                           // press clock older than the modal: ignored
+  TEST_ASSERT_FALSE(h.holding());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -725,5 +759,7 @@ int main() {
   RUN_TEST(test_chunked_decodes_stream);
   RUN_TEST(test_chunked_byte_at_a_time_and_ext);
   RUN_TEST(test_chunked_errors);
+  RUN_TEST(test_hold_to_approve);
+  RUN_TEST(test_hold_released_early_or_reset);
   return UNITY_END();
 }

@@ -14,5 +14,5 @@ Firmware + host hook for a LilyGO T-Deck Plus that shows Claude Code session sta
 - Drive every SPI chip-select high before initialising any SPI device (`board::begin()`); take `board::spiMutex()` for SD access.
 - `src/core/` is pure C++ (no Arduino/hardware calls) so it runs in the `native` test env.
 - Only the UI task touches LVGL. Network handlers never block; long-polls are answered asynchronously.
-- The device never approves without a physical keypress. The hook never approves by default; any error/timeout means no decision (terminal prompt).
+- The device never approves without a deliberate physical action: the Y key or a 1 s hold on the on-screen Allow button, never a tap. The hook never approves by default; any error/timeout means no decision (terminal prompt).
 - Each milestone ends flashed on the real device with its acceptance checks passing, then a commit tagged `mN`.

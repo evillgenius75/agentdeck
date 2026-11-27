@@ -84,6 +84,21 @@ inline Row makeRow(lv_obj_t* parent, int height = 30) {
   return r;
 }
 
+// Touch (M5c): call cb(index) when `o` is tapped. LVGL doesn't send CLICKED
+// after a drag, so swiping a list to scroll it never taps a row.
+using TapFn = void (*)(int index);
+inline void onTap(lv_obj_t* o, TapFn cb, int index = 0) {
+  lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_user_data(o, (void*)(intptr_t)index);
+  lv_obj_add_event_cb(
+      o,
+      [](lv_event_t* e) {
+        auto fn = (TapFn)lv_event_get_user_data(e);
+        fn((int)(intptr_t)lv_obj_get_user_data((lv_obj_t*)lv_event_get_current_target(e)));
+      },
+      LV_EVENT_CLICKED, (void*)cb);
+}
+
 inline void selectRow(const Row& r, bool selected) {
   lv_obj_set_style_outline_width(r.root, selected ? 2 : 0, 0);
 }

@@ -1,6 +1,7 @@
 // Device-side approval flow (PRD FR-6): ties the approval queue to session
 // state, and writes the decision log. Only decide() can allow or deny, and it
-// is called only from a physical Y/N keypress in the UI.
+// is called only from a deliberate physical action in the UI: a Y/N keypress,
+// a tap on Deny, or a 1 s hold on Allow (never a tap).
 #pragma once
 #include "../core/approvals.h"
 
@@ -14,9 +15,9 @@ CreateResult create(const core::ApprovalRequest& r, char* outId, size_t idCap);
 // From the HTTP handler (DELETE): answered in the terminal instead.
 bool cancel(const char* id);
 
-// From the UI on a physical keypress. Returns false if `id` is no longer the
-// front pending approval (expired or cancelled in the meantime).
-bool decide(const char* id, bool allow);
+// From the UI on a deliberate physical action (see above). Returns false if
+// `id` is no longer the front pending approval (expired or cancelled).
+bool decide(const char* id, bool allow, core::DecidedVia via);
 
 // From the UI task: expire overdue approvals and append resolved ones to the
 // SD decision log (FR-6.4). Call about once a second.

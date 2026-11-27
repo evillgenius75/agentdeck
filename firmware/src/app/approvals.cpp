@@ -55,11 +55,14 @@ bool cancel(const char* id) {
   return ok;
 }
 
-bool decide(const char* id, bool allow) {
+bool decide(const char* id, bool allow, core::DecidedVia via) {
   bool ok = app::withAll([&](core::SessionStore& s, core::ApprovalQueue& q) {
     uint32_t now = app::nowMs();
     core::Approval* a = q.decide(id, allow, now);
-    if (a) resolveSession(s, q, *a, now);
+    if (a) {
+      a->via = (uint8_t)via;
+      resolveSession(s, q, *a, now);
+    }
     return a != nullptr;
   });
   if (ok) app::notify(app::Change::Approvals);
@@ -97,6 +100,7 @@ void tick() {
       d["summary"] = a.summary;
       d["decision"] = core::decisionName(a.decision);
       d["waited_s"] = (a.decidedMs - a.createdMs) / 1000;
+      if (const char* v = core::viaName((core::DecidedVia)a.via)) d["via"] = v;
       serializeJson(d, pending[n].line, sizeof(pending[n].line));
       a.logged = true;
       n++;

@@ -99,4 +99,32 @@ Approval* ApprovalQueue::cancel(const char* id, uint32_t nowMs) {
   return nullptr;
 }
 
+void HoldToApprove::reset(uint32_t modalShownMs) {
+  shown_ = modalShownMs;
+  holding_ = false;
+}
+
+void HoldToApprove::press(uint32_t now) {
+  // Signed difference: `now` may come from a clock read before shown_.
+  if ((int32_t)(now - shown_) < (int32_t)kKeyGuardMs) return;  // too soon: ignored until a new press
+  start_ = now;
+  holding_ = true;
+}
+
+void HoldToApprove::release() { holding_ = false; }
+
+bool HoldToApprove::tick(uint32_t now) {
+  if (!holding_ || (int32_t)(now - start_) < (int32_t)kHoldToApproveMs) return false;
+  holding_ = false;
+  return true;
+}
+
+uint8_t HoldToApprove::progressPercent(uint32_t now) const {
+  if (!holding_) return 0;
+  int32_t held = (int32_t)(now - start_);
+  if (held <= 0) return 0;
+  if (held >= (int32_t)kHoldToApproveMs) return 100;
+  return (uint8_t)(held * 100 / (int32_t)kHoldToApproveMs);
+}
+
 }  // namespace core
