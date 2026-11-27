@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 
 #include "../api/server.h"
+#include "../audio/mic.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
 #include "../storage/logger.h"
@@ -88,6 +89,14 @@ static void handle(const String& raw) {
     } else {
       out["error"] = "kind must be waiting, approval, done or error";
     }
+  } else if (strcmp(cmd, "mic_test") == 0) {
+    // {"cmd":"mic_test","ms":3000}: RMS of each mic channel while you talk.
+    uint32_t ms = in["ms"] | 3000;
+    if (ms > 10000) ms = 10000;
+    uint16_t l = 0, r = 0;
+    out["ok"] = audio::mic::testLevels(ms, l, r);
+    out["left"] = l;
+    out["right"] = r;
   } else if (strcmp(cmd, "log") == 0) {
     // {"cmd":"log","bytes":N}: print the end of the live SD log, then reply.
     size_t bytes = in["bytes"] | 8192;

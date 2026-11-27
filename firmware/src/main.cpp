@@ -12,6 +12,7 @@
 #include "board/display.h"
 #include "input/input.h"
 #include "input/touch.h"
+#include "audio/mic.h"
 #include "net/relay_client.h"
 #include "net/wifi_manager.h"
 #include "storage/config_store.h"
@@ -44,6 +45,7 @@ void setup() {
   input::touch::begin();
   board::sleepRadioAndGps();
   audio::begin();
+  audio::mic::begin();
   alerts::begin();
 
   ui::begin(tft, config_store::sourceName(src));

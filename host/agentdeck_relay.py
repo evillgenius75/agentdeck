@@ -11,6 +11,10 @@ with read-only tools and streams the reply back as newline-delimited JSON.
          {"type":"tool","name":"Read","detail":"~/notes.txt"}
          {"type":"ping"}                          (keep-alive every 15 s)
          {"type":"done"} | {"type":"error","message":"..."}
+  POST /v1/transcribe   body: raw 16 kHz mono s16le PCM, <= 30 s
+                        Content-Type: audio/L16;rate=16000
+      -> {"text": "..."}   (forwarded to agentdeck_stt.py on 127.0.0.1:8789)
+         503 if the speech service is down, 413 over 30 s, 409 while busy
   GET  /v1/health -> {"ok": true, "version": "..."}   (no auth)
 
 Usage:
@@ -37,10 +41,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
 REPLY_TIMEOUT_S = 180
@@ -49,6 +55,12 @@ MAX_CONVERSATIONS = 200
 READ_ONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
 SYSTEM_PROMPT = ("Your answers are shown on a 320x240 handheld screen: be concise, use plain text, "
                  "no markdown tables or headings.")
+STT_URL = "http://127.0.0.1:8789/transcribe"   # config key "stt_url" overrides
+STT_TIMEOUT_S = 60
+AUDIO_RATE = 16000
+MAX_AUDIO_SECONDS = 30
+MAX_AUDIO_BYTES = AUDIO_RATE * 2 * MAX_AUDIO_SECONDS   # 960,000 bytes (s16le mono)
+STT_DOWN_MESSAGE = "Speech service unavailable"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 FAIL_LIMIT = 5          # failed auths per client per window
@@ -241,6 +253,37 @@ class Relay:
         return args
 
 
+    def forward_audio(self, pcm, content_type):
+        """POST the PCM to the local STT service. Returns (status, json)."""
+        url = self.cfg.get("stt_url") or STT_URL
+        req = urllib.request.Request(url, data=pcm, method="POST", headers={
+            "Content-Type": content_type or "audio/L16;rate=%d" % AUDIO_RATE})
+        try:
+            with urllib.request.urlopen(req, timeout=STT_TIMEOUT_S) as resp:
+                body = json.loads(resp.read(64 * 1024))
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500:  # the STT service rejected the audio: pass it on
+                try:
+                    msg = json.loads(e.read(4096)).get("error")
+                except (ValueError, AttributeError, OSError):
+                    msg = None
+                return e.code, {"error": msg or "speech service rejected the audio"}
+            return 502, {"error": "speech service error"}
+        except (urllib.error.URLError, ConnectionError) as e:
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, TimeoutError) or "timed out" in str(reason):
+                return 504, {"error": "Speech service timed out"}
+            return 503, {"error": STT_DOWN_MESSAGE}
+        except TimeoutError:
+            return 504, {"error": "Speech service timed out"}
+        except (ValueError, OSError):
+            return 502, {"error": "speech service error"}
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            return 502, {"error": "speech service error"}
+        return 200, {"text": text}
+
+
 def make_handler(relay):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"  # no chunked encoding: the device reads until close
@@ -282,7 +325,10 @@ def make_handler(relay):
             self.send_json(404, {"error": "not found"})
 
         def do_POST(self):
-            if self.path.split("?")[0] != "/v1/chat":
+            path = self.path.split("?")[0]
+            if path == "/v1/transcribe":
+                return self.transcribe()
+            if path != "/v1/chat":
                 return self.send_json(404, {"error": "not found"})
             if not self.authorized():
                 return
@@ -317,6 +363,31 @@ def make_handler(relay):
                 self.stream(message, conv, new)
             finally:
                 relay.busy.release()
+
+        def transcribe(self):
+            if not self.authorized():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length > MAX_AUDIO_BYTES:
+                return self.send_json(413, {"error": "audio longer than %d s" % MAX_AUDIO_SECONDS})
+            if length < 2:
+                return self.send_json(400, {"error": "empty audio"})
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "audio/l16":
+                return self.send_json(415, {"error": "expected audio/L16;rate=16000"})
+            pcm = self.rfile.read(length)   # held in memory only, never written to disk
+            if len(pcm) != length:
+                return self.send_json(400, {"error": "short body"})
+            if not relay.busy.acquire(blocking=False):
+                return self.send_json(409, {"error": "busy"})
+            try:
+                code, obj = relay.forward_audio(pcm, self.headers.get("Content-Type"))
+            finally:
+                relay.busy.release()
+            self.send_json(code, obj)
 
         def write_line(self, obj):
             self.wfile.write((json.dumps(obj) + "\n").encode())

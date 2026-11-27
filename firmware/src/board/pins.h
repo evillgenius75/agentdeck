@@ -40,6 +40,13 @@
 #define BOARD_I2S_WS        5
 #define BOARD_I2S_DOUT      6
 
+// ES7210 microphone ADC (M5d): I2C config on the shared bus, own I2S lines.
+// From examples/UnitTest/utilities.h at the commit above.
+#define BOARD_ES7210_MCLK   48
+#define BOARD_ES7210_LRCK   21
+#define BOARD_ES7210_SCK    47
+#define BOARD_ES7210_DIN    14
+
 // Battery voltage through a 1:2 divider.
 #define BOARD_BAT_ADC       4
 

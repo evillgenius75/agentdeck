@@ -235,6 +235,7 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 - FR-10.3 The relay requires its own bearer token (constant-time compare, rate-limited), handles one chat at a time, caps a reply at 180 s and only resumes conversations it created.
 - FR-10.4 v1 chats are read-only: only read and web tools are available and anything needing permission is denied. Device approvals for actions in chats come later.
 - FR-10.5 Approvals and alerts take priority over the chat screen; a reply that finishes while chat is hidden shows a toast.
+- FR-10.6 Voice questions (added in M5d): Enter on an empty line, or the mic button, records from the built-in microphone (ES7210, MIC1, 16 kHz). Recording stops on Enter or a tap, after 2 s of silence, or at 30 s; Backspace discards it, and an approval arriving cancels it. The audio goes only to the user's relay (`POST /v1/transcribe`), which transcribes it on the server (faster-whisper, English) without storing it. The transcript is placed in the input line to check before Enter sends it. Voice never decides an approval.
 
 ## Host integration (Claude Code)
 
@@ -283,7 +284,7 @@ One small host-side program, `agentdeck-hook`, connects Claude Code to the devic
 | NFR-6 | Recovery | A hardware watchdog reboots a hung device within 10 s; it boots back to a usable state. | Forced hang test |
 | NFR-7 | Security | Mutating endpoints need the bearer token; it is compared in constant time; failed attempts are rate-limited to 5 per minute per IP. | API tests |
 | NFR-8 | Security | The device never stores or shows full tool input beyond the 1 KB truncated, masked detail. | Code review + test |
-| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10). No telemetry. | Packet capture |
+| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10), including voice recordings for transcription (FR-10.6), which the relay does not store. No telemetry. | Packet capture |
 | NFR-10 | Power | On battery with screen timeout 60 s: at least 8 h of normal use. Screen dims to 30% after 30 s idle. | Battery run-down test |
 | NFR-11 | Code quality | Firmware builds with no warnings at `-Wall`; core logic (session store, API parsing, config) is free of Arduino and hardware calls so it runs in native unit tests. | CI build |
 

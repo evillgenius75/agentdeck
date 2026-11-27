@@ -516,6 +516,7 @@ static bool refreshApproval(uint32_t now) {
   if (changed && s_apprActive) {
     s_modalShownMs = now;
     s_hold.reset(now);
+    chat::cancelVoice();  // FR-10.5: approvals come first
     lv_obj_scroll_to_y(s_mBody, 0, LV_ANIM_OFF);
     logger::printf("[approval] showing %s %s: %s\n", s_appr.id, s_appr.tool, s_appr.summary);
   }

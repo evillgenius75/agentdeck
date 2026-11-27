@@ -18,7 +18,13 @@ static constexpr uint32_t kIdleTimeoutMs = 90000;    // no bytes at all for this
 static constexpr uint32_t kTotalTimeoutMs = 200000;  // relay caps a reply at 180 s
 static constexpr size_t kMaxLine = 4096;
 
-static QueueHandle_t s_requests;  // char* messages (heap)
+struct Request {
+  bool transcribe;
+  char* text;          // chat message (heap), or null
+  const int16_t* pcm;  // transcribe: 16 kHz mono samples, owned by the caller
+  size_t samples;
+};
+static QueueHandle_t s_requests;  // Request* (heap)
 static QueueHandle_t s_events;    // Event
 static volatile bool s_busy = false;
 static volatile bool s_cancel = false;
@@ -151,18 +157,96 @@ static void handleLine(const String& line, bool& sawDone) {
   }
 }
 
-static void runRequest(const char* message) {
-  auto& cfg = app::config();
+// Connect to the relay. On failure pushes an error event and returns null.
+struct Conn {
+  WiFiClientSecure tls;
+  WiFiClient plain;
+  Client* c = nullptr;
   Url u;
-  if (!parseUrl(cfg.relayUrl, u)) {
+  uint32_t t0 = 0;
+  uint32_t lastByte = 0;
+};
+
+static bool openConn(Conn& k, const char* what) {
+  auto& cfg = app::config();
+  if (!parseUrl(cfg.relayUrl, k.u)) {
     push(EventKind::Error, "Chat server URL is not valid (Settings > Chat server).");
-    return;
+    return false;
   }
   if (WiFi.status() != WL_CONNECTED) {
     push(EventKind::Error, "No Wi-Fi connection.");
-    return;
+    return false;
   }
+  k.c = &k.plain;
+  if (k.u.tls) {
+    k.tls.setCACert(kRelayRootCAs);
+    k.tls.setHandshakeTimeout(kConnectTimeoutMs / 1000);
+    k.c = &k.tls;
+  }
+  k.t0 = millis();
+  bool ok = k.u.tls ? k.tls.connect(k.u.host.c_str(), k.u.port, kConnectTimeoutMs)
+                    : k.plain.connect(k.u.host.c_str(), k.u.port, kConnectTimeoutMs);
+  if (!ok) {
+    char err[128] = "";
+    if (k.u.tls) k.tls.lastError(err, sizeof(err));
+    logger::printf("[%s] connect to %s:%u failed %s", what, k.u.host.c_str(), k.u.port, err);
+    push(EventKind::Error, "Couldn't reach the chat server.");
+    return false;
+  }
+  logger::printf("[%s] connected to %s in %lu ms", what, k.u.host.c_str(), (unsigned long)(millis() - k.t0));
+  k.lastByte = millis();
+  return true;
+}
 
+// Request line + common headers (ends with "Content-Length: N\r\n\r\n").
+static String requestHead(const Conn& k, const char* path, const char* type, const char* accept, size_t len) {
+  String req;
+  req.reserve(320);
+  req += "POST " + k.u.prefix + path + " HTTP/1.1\r\nHost: " + k.u.host + "\r\nAuthorization: Bearer ";
+  req += app::config().relayToken;
+  req += "\r\nContent-Type: ";
+  req += type;
+  req += "\r\nAccept: ";
+  req += accept;
+  req += "\r\nConnection: close\r\nContent-Length: ";
+  req += String((unsigned long)len) + "\r\n\r\n";
+  return req;
+}
+
+// Read the status line and headers. Returns false (after pushing an error) on
+// a timeout or a non-200 status; `onError` maps relay-specific codes first.
+static bool readHead(Conn& k, bool& chunked, const char* (*onError)(int)) {
+  String line;
+  if (!readLine(*k.c, line, k.t0, k.lastByte)) {
+    push(EventKind::Error, s_cancel ? "Stopped." : "No answer from the chat server.");
+    return false;
+  }
+  int code = 0;
+  sscanf(line.c_str(), "HTTP/%*s %d", &code);
+  chunked = false;
+  while (readLine(*k.c, line, k.t0, k.lastByte) && line.length()) {
+    line.toLowerCase();
+    if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) chunked = true;
+  }
+  if (code == 200) return true;
+  const char* msg = onError ? onError(code) : nullptr;
+  if (!msg) msg = httpError(code);
+  char buf[64];
+  if (!msg) {
+    snprintf(buf, sizeof(buf), "Chat server error (HTTP %d).", code);
+    msg = buf;
+  }
+  logger::printf("[relay] HTTP %d", code);
+  push(EventKind::Error, msg);
+  return false;
+}
+
+static const char* chatError(int code) {
+  if (code == 404) newConversation();
+  return nullptr;
+}
+
+static void runRequest(const char* message) {
   JsonDocument body;
   xSemaphoreTake(s_convMutex, portMAX_DELAY);
   if (s_conversation[0]) body["conversation"] = s_conversation;
@@ -172,60 +256,21 @@ static void runRequest(const char* message) {
   String json;
   serializeJson(body, json);
 
-  WiFiClientSecure tls;
-  WiFiClient plain;
-  Client* c = &plain;
-  if (u.tls) {
-    tls.setCACert(kRelayRootCAs);
-    tls.setHandshakeTimeout(kConnectTimeoutMs / 1000);
-    c = &tls;
-  }
-  uint32_t t0 = millis();
-  bool ok = u.tls ? tls.connect(u.host.c_str(), u.port, kConnectTimeoutMs) : plain.connect(u.host.c_str(), u.port, kConnectTimeoutMs);
-  if (!ok) {
-    char err[128] = "";
-    if (u.tls) tls.lastError(err, sizeof(err));
-    logger::printf("[chat] connect to %s:%u failed %s", u.host.c_str(), u.port, err);
-    push(EventKind::Error, "Couldn't reach the chat server.");
-    return;
-  }
-  logger::printf("[chat] connected to %s in %lu ms", u.host.c_str(), (unsigned long)(millis() - t0));
-
-  String req;
-  req.reserve(json.length() + 256);
-  req += "POST " + u.prefix + "/v1/chat HTTP/1.1\r\nHost: " + u.host + "\r\nAuthorization: Bearer ";
-  req += cfg.relayToken;
-  req += "\r\nContent-Type: application/json\r\nAccept: application/x-ndjson\r\nConnection: close\r\nContent-Length: ";
-  req += String(json.length()) + "\r\n\r\n" + json;
+  Conn k;
+  if (!openConn(k, "chat")) return;
+  Client* c = k.c;
+  String req = requestHead(k, "/v1/chat", "application/json", "application/x-ndjson", json.length());
+  req += json;
   c->write((const uint8_t*)req.c_str(), req.length());
 
-  uint32_t lastByte = millis();
-  String line;
-  if (!readLine(*c, line, t0, lastByte)) {
-    push(EventKind::Error, s_cancel ? "Stopped." : "No answer from the chat server.");
-    c->stop();
-    return;
-  }
-  int code = 0;
-  sscanf(line.c_str(), "HTTP/%*s %d", &code);
   bool chunked = false;
-  while (readLine(*c, line, t0, lastByte) && line.length()) {
-    line.toLowerCase();
-    if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) chunked = true;
-  }
-  if (code != 200) {
-    const char* msg = httpError(code);
-    char buf[64];
-    if (!msg) {
-      snprintf(buf, sizeof(buf), "Chat server error (HTTP %d).", code);
-      msg = buf;
-    }
-    if (code == 404) newConversation();
-    logger::printf("[chat] HTTP %d", code);
-    push(EventKind::Error, msg);
+  if (!readHead(k, chunked, chatError)) {
     c->stop();
     return;
   }
+  uint32_t& t0 = k.t0;
+  uint32_t& lastByte = k.lastByte;
+  String line;
   // The relay replies with HTTP/1.0 framing (body ends at close), but Tailscale
   // Funnel re-chunks it for HTTP/1.1 clients, so decode chunks when present.
   bool sawDone = false;
@@ -259,20 +304,81 @@ static void runRequest(const char* message) {
   logger::printf("[chat] reply finished in %lu ms%s", (unsigned long)(millis() - t0), sawDone ? "" : " (incomplete)");
 }
 
+static const char* transcribeError(int code) {
+  switch (code) {
+    case 413: return "That recording is too long.";
+    case 503: return "Speech service unavailable on the server.";
+    default: return nullptr;
+  }
+}
+
+// M5d: upload a recording, get the transcript back as one Transcript event.
+static void runTranscribe(const int16_t* pcm, size_t samples) {
+  Conn k;
+  if (!openConn(k, "voice")) return;
+  Client* c = k.c;
+  size_t bytes = samples * sizeof(int16_t);
+  String head = requestHead(k, "/v1/transcribe", "audio/L16;rate=16000", "application/json", bytes);
+  c->write((const uint8_t*)head.c_str(), head.length());
+  const uint8_t* p = (const uint8_t*)pcm;
+  size_t sent = 0;
+  while (sent < bytes) {
+    if (s_cancel || !c->connected()) break;
+    size_t n = bytes - sent > 4096 ? 4096 : bytes - sent;
+    size_t w = c->write(p + sent, n);
+    if (w == 0) break;
+    sent += w;
+  }
+  if (sent < bytes) {
+    push(EventKind::Error, s_cancel ? "Stopped." : "Upload failed.");
+    c->stop();
+    return;
+  }
+  logger::printf("[voice] uploaded %u bytes in %lu ms", (unsigned)bytes, (unsigned long)(millis() - k.t0));
+
+  bool chunked = false;
+  if (!readHead(k, chunked, transcribeError)) {
+    c->stop();
+    return;
+  }
+  String body;
+  core::ChunkedDecoder dechunk;
+  while (body.length() < 8192) {
+    int ch = readByte(*c, k.t0, k.lastByte);
+    if (ch < 0) break;
+    if (chunked) {
+      ch = dechunk.feed((uint8_t)ch);
+      if (dechunk.error() || dechunk.done()) break;
+      if (ch < 0) continue;
+    }
+    body += (char)ch;
+  }
+  c->stop();
+  JsonDocument d;
+  if (deserializeJson(d, body) != DeserializationError::Ok || !d["text"].is<const char*>()) {
+    push(EventKind::Error, s_cancel ? "Stopped." : "Couldn't read the transcript.");
+    return;
+  }
+  logger::printf("[voice] transcript in %lu ms", (unsigned long)(millis() - k.t0));
+  push(EventKind::Transcript, d["text"]);
+}
+
 static void task(void*) {
   for (;;) {
-    char* msg = nullptr;
-    if (xQueueReceive(s_requests, &msg, portMAX_DELAY) != pdTRUE || !msg) continue;
+    Request* r = nullptr;
+    if (xQueueReceive(s_requests, &r, portMAX_DELAY) != pdTRUE || !r) continue;
     s_cancel = false;
-    runRequest(msg);
-    free(msg);
+    if (r->transcribe) runTranscribe(r->pcm, r->samples);
+    else runRequest(r->text);
+    if (r->text) free(r->text);
+    delete r;
     s_busy = false;
     app::notify(app::Change::Chat);
   }
 }
 
 void begin() {
-  s_requests = xQueueCreate(1, sizeof(char*));
+  s_requests = xQueueCreate(1, sizeof(Request*));
   s_events = xQueueCreate(48, sizeof(Event));
   s_convMutex = xSemaphoreCreateMutex();
   // TLS handshakes need a deep stack.
@@ -282,17 +388,27 @@ void begin() {
 bool configured() { return app::config().relayUrl[0] != 0; }
 bool busy() { return s_busy; }
 
+static bool enqueue(Request* r) {
+  s_busy = true;
+  if (xQueueSend(s_requests, &r, 0) != pdTRUE) {
+    s_busy = false;
+    if (r->text) free(r->text);
+    delete r;
+    return false;
+  }
+  return true;
+}
+
 bool send(const char* message) {
   if (s_busy || !configured() || !message || !*message) return false;
   char* m = dupStr(message, strlen(message));
   if (!m) return false;
-  s_busy = true;
-  if (xQueueSend(s_requests, &m, 0) != pdTRUE) {
-    s_busy = false;
-    free(m);
-    return false;
-  }
-  return true;
+  return enqueue(new Request{false, m, nullptr, 0});
+}
+
+bool transcribe(const int16_t* pcm, size_t samples) {
+  if (s_busy || !configured() || !pcm || !samples) return false;
+  return enqueue(new Request{true, nullptr, pcm, samples});
 }
 
 void cancel() {

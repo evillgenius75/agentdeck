@@ -3,6 +3,8 @@
 #include <Arduino.h>
 
 #include "../app/state.h"
+#include "../audio/audio.h"
+#include "../audio/mic.h"
 #include "../net/relay_client.h"
 #include "../storage/logger.h"
 #include "ui.h"
@@ -15,7 +17,10 @@ static constexpr uint32_t kUserScrollHoldMs = 8000;       // don't auto-scroll r
 
 enum class Kind : uint8_t { User, Assistant, Tool, Info, Error };
 
-static lv_obj_t *s_root, *s_log, *s_input, *s_spinner;
+static lv_obj_t *s_root, *s_log, *s_input, *s_spinner, *s_mic, *s_micIcon;
+enum class Voice : uint8_t { None, Listening, Transcribing };
+static Voice s_voice = Voice::None;
+static void toggleVoice();
 static lv_obj_t* s_current = nullptr;  // assistant label receiving text deltas
 static std::function<void()> s_onExit;
 static uint32_t s_userScrollMs = 0;
@@ -56,7 +61,7 @@ void build(lv_obj_t* scr) {
   lv_textarea_set_one_line(s_input, true);
   lv_textarea_set_max_length(s_input, 1000);
   lv_textarea_set_placeholder_text(s_input, "Ask the server...");
-  lv_obj_set_size(s_input, kW - 36, kInputH - 4);
+  lv_obj_set_size(s_input, kW - 70, kInputH - 4);
   lv_obj_align(s_input, LV_ALIGN_LEFT_MID, 3, 0);
   lv_obj_set_style_text_font(s_input, &lv_font_montserrat_14, 0);
   lv_obj_set_style_bg_color(s_input, lv_color_hex(theme::kCard), 0);
@@ -64,6 +69,20 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_border_width(s_input, 0, 0);
   lv_obj_set_style_pad_ver(s_input, 4, 0);
   lv_obj_add_state(s_input, LV_STATE_FOCUSED);
+
+  // Mic button (M5d): tap to start/stop a voice question.
+  s_mic = lv_obj_create(bar);
+  lv_obj_remove_style_all(s_mic);
+  lv_obj_set_size(s_mic, 30, kInputH - 4);
+  lv_obj_align(s_mic, LV_ALIGN_RIGHT_MID, -34, 0);
+  lv_obj_set_style_radius(s_mic, 5, 0);
+  lv_obj_set_style_bg_color(s_mic, lv_color_hex(theme::kCard), 0);
+  lv_obj_set_style_bg_opa(s_mic, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(s_mic, LV_OBJ_FLAG_SCROLLABLE);
+  s_micIcon = label(s_mic, &lv_font_montserrat_16, theme::kMuted);
+  lv_label_set_text(s_micIcon, LV_SYMBOL_AUDIO);
+  lv_obj_center(s_micIcon);
+  onTap(s_mic, [](int) { toggleVoice(); });
 
   s_spinner = lv_spinner_create(bar);
   lv_obj_set_size(s_spinner, 22, 22);
@@ -116,7 +135,7 @@ static void showHelp() {
   }
   char buf[300];
   snprintf(buf, sizeof(buf),
-           "Ask %s anything.\nEnter: send   Backspace on empty: back\nBall press: stop   /new: new conversation",
+           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation",
            url);
   addMessage(Kind::Info, buf);
 }
@@ -132,10 +151,74 @@ void open(std::function<void()> onExit) {
 bool active() { return s_root && visible(s_root); }
 
 static void leave() {
+  cancelVoice();
   show(s_root, false);
   auto cb = std::move(s_onExit);
   s_onExit = nullptr;
   if (cb) cb();
+}
+
+static void setVoice(Voice v) {
+  s_voice = v;
+  uint32_t col = v == Voice::Listening ? theme::kRed : v == Voice::Transcribing ? theme::kAmber : theme::kMuted;
+  lv_obj_set_style_text_color(s_micIcon, lv_color_hex(col), 0);
+  if (v == Voice::None) lv_textarea_set_placeholder_text(s_input, "Ask the server...");
+  if (v == Voice::Transcribing) lv_textarea_set_placeholder_text(s_input, "Transcribing...");
+  setBusy(v == Voice::Transcribing || relay::busy());
+}
+
+static void startVoice() {
+  if (!audio::mic::present()) {
+    toast("No microphone found");
+    return;
+  }
+  if (!relay::configured()) {
+    showHelp();
+    return;
+  }
+  if (relay::busy()) {
+    toast("Still answering; press the ball to stop");
+    return;
+  }
+  if (!audio::mic::start()) {
+    toast("Couldn't start the microphone");
+    return;
+  }
+  audio::tone(1200, 60, 40);
+  setVoice(Voice::Listening);
+}
+
+// Recording finished (you, silence, or the 30 s cap): upload it.
+static void finishVoice() {
+  audio::tone(800, 60, 40);
+  size_t n = audio::mic::sampleCount();
+  if (!audio::mic::heardSpeech() || n < 16000 / 3) {
+    audio::mic::release();
+    setVoice(Voice::None);
+    addMessage(Kind::Info, "Didn't hear anything.");
+    return;
+  }
+  if (!relay::transcribe(audio::mic::samples(), n)) {
+    audio::mic::release();
+    setVoice(Voice::None);
+    addMessage(Kind::Error, "Couldn't send the recording.");
+    return;
+  }
+  setVoice(Voice::Transcribing);
+}
+
+static void toggleVoice() {
+  if (s_voice == Voice::Listening) audio::mic::stop();
+  else if (s_voice == Voice::None) startVoice();
+}
+
+void cancelVoice() {
+  if (s_voice != Voice::Listening) return;
+  audio::mic::stop();
+  while (audio::mic::state() == audio::mic::State::Recording) delay(5);  // ends within one 20 ms frame
+  audio::mic::release();
+  setVoice(Voice::None);
+  logger::printf("[voice] recording cancelled");
 }
 
 static void sendInput() {
@@ -182,7 +265,15 @@ void input(int key, const Nav& nav, uint32_t now) {
     return;
   }
   if (key <= 0) return;
-  if (key == '\r' || key == '\n') {
+  if (s_voice == Voice::Listening) {  // Enter stops (and sends), Backspace discards
+    if (key == '\r' || key == '\n') audio::mic::stop();
+    else if (key == 0x08) cancelVoice();
+    return;
+  }
+  if (s_voice == Voice::Transcribing) return;
+  if ((key == '\r' || key == '\n') && !lv_textarea_get_text(s_input)[0]) {
+    startVoice();
+  } else if (key == '\r' || key == '\n') {
     sendInput();
   } else if (key == 0x08) {
     if (lv_textarea_get_text(s_input)[0]) lv_textarea_delete_char(s_input);
@@ -222,13 +313,40 @@ void poll(uint32_t now) {
         break;
       case relay::EventKind::Error:
         s_current = nullptr;
+        if (s_voice == Voice::Transcribing) {
+          audio::mic::release();
+          setVoice(Voice::None);
+        }
         setBusy(false);
         addMessage(Kind::Error, e.text ? e.text : "error");
+        break;
+      case relay::EventKind::Transcript:
+        audio::mic::release();
+        setVoice(Voice::None);
+        if (e.text && e.text[0]) {
+          lv_textarea_set_text(s_input, e.text);  // check it, then Enter sends
+          if (!active()) toast(LV_SYMBOL_AUDIO " Transcript ready (press T)");
+        } else {
+          addMessage(Kind::Info, "Didn't catch that.");
+        }
         break;
     }
     relay::freeEvent(e);
   }
-  if (!relay::busy() && visible(s_spinner)) setBusy(false);
+  audio::mic::poll();
+  if (s_voice == Voice::Listening) {
+    if (audio::mic::state() == audio::mic::State::Stopped) {
+      finishVoice();
+    } else {
+      static char buf[48];
+      int bars = audio::mic::level() / 400;
+      if (bars > 10) bars = 10;
+      snprintf(buf, sizeof(buf), "Listening... %lus  %.*s", (unsigned long)(audio::mic::elapsedMs() / 1000), bars,
+               "||||||||||");
+      lv_textarea_set_placeholder_text(s_input, buf);
+    }
+  }
+  if (!relay::busy() && s_voice != Voice::Transcribing && visible(s_spinner)) setBusy(false);
   if (s_needScroll && active() && (!s_userScrollMs || now - s_userScrollMs > kUserScrollHoldMs)) {
     s_needScroll = false;
     lv_obj_update_layout(s_log);

@@ -222,3 +222,159 @@ def test_config_files_are_private(server):
     assert oct(os.stat(server.dir / "config.json").st_mode & 0o777) == "0o600"
     post(server, {"conversation": None, "message": "x"})
     assert oct(os.stat(server.dir / "state.json").st_mode & 0o777) == "0o600"
+
+
+# ---- /v1/transcribe (M5d) -------------------------------------------------------
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+AUDIO_CT = "audio/L16;rate=16000"
+
+
+@pytest.fixture
+def fake_stt():
+    """A stand-in for agentdeck_stt.py: records requests, replies per `mode`."""
+    st = type("F", (), {})()
+    st.requests = []
+    st.mode = "ok"
+    st.release = threading.Event()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            st.requests.append((self.path, self.headers.get("Content-Type"), body))
+            if st.mode == "slow":
+                st.release.wait(10)
+            if st.mode == "reject":
+                code, obj = 415, {"error": "expected audio/L16;rate=16000 mono"}
+            elif st.mode == "crash":
+                code, obj = 500, {"error": "transcription failed"}
+            else:
+                code, obj = 200, {"text": "what is the weather tomorrow"}
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    st.url = "http://127.0.0.1:%d/transcribe" % srv.server_address[1]
+    yield st
+    st.release.set()
+    srv.shutdown()
+    srv.server_close()
+
+
+def transcribe(s, audio, token=None, ctype=AUDIO_CT, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+    h = {"Authorization": "Bearer " + (s.token if token is None else token), "Content-Type": ctype}
+    h.update(headers or {})
+    conn.request("POST", "/v1/transcribe", body=audio, headers=h)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    return resp.status, (json.loads(data) if data else None)
+
+
+def _free_port():
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+def test_transcribe_happy_path(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    audio = b"\x01\x02" * 16000
+    status, body = transcribe(server, audio)
+    assert status == 200 and body == {"text": "what is the weather tomorrow"}
+    path, ctype, got = fake_stt.requests[0]
+    assert path == "/transcribe" and ctype == AUDIO_CT and got == audio
+    assert calls(server) == []          # no claude run for a transcription
+
+
+def test_transcribe_auth_and_rate_limit(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    assert transcribe(server, b"\0\0" * 10, token="wrong") == (401, None)
+    for _ in range(relay.FAIL_LIMIT - 1):
+        assert transcribe(server, b"\0\0", token="wrong")[0] == 401
+    assert transcribe(server, b"\0\0")[0] == 429      # shares the limiter with /v1/chat
+    assert post(server, {"conversation": None, "message": "x"})[0] == 429
+    assert fake_stt.requests == []
+
+
+def test_transcribe_413_over_30s(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    assert relay.MAX_AUDIO_BYTES == 16000 * 2 * 30
+    assert transcribe(server, b"\0" * (relay.MAX_AUDIO_BYTES + 2))[0] == 413
+    assert transcribe(server, b"\0" * relay.MAX_AUDIO_BYTES)[0] == 200
+    assert len(fake_stt.requests) == 1
+
+
+def test_transcribe_bad_input(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    assert transcribe(server, b"")[0] == 400
+    assert transcribe(server, b"\0\0" * 10, ctype="application/json")[0] == 415
+    assert fake_stt.requests == []
+
+
+def test_transcribe_stt_down_503(server):
+    server.relay.cfg["stt_url"] = "http://127.0.0.1:%d/transcribe" % _free_port()
+    assert transcribe(server, b"\0\0" * 100) == (503, {"error": "Speech service unavailable"})
+
+
+def test_transcribe_stt_errors(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    fake_stt.mode = "reject"
+    assert transcribe(server, b"\0\0" * 10) == (415, {"error": "expected audio/L16;rate=16000 mono"})
+    fake_stt.mode = "crash"
+    assert transcribe(server, b"\0\0" * 10) == (502, {"error": "speech service error"})
+
+
+def test_transcribe_timeout_504(server, fake_stt, monkeypatch):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    fake_stt.mode = "slow"
+    monkeypatch.setattr(relay, "STT_TIMEOUT_S", 0.5)
+    assert transcribe(server, b"\0\0" * 10) == (504, {"error": "Speech service timed out"})
+
+
+def test_transcribe_and_chat_share_busy_lock(server, fake_stt, monkeypatch):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    # A chat in progress blocks transcription...
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "hang")
+
+    def slow_chat():
+        try:
+            post(server, {"conversation": None, "message": "slow"})
+        except OSError:
+            pass  # the hung reply times out after the test; that's expected
+
+    threading.Thread(target=slow_chat, daemon=True).start()
+    deadline = time.time() + 5
+    while not calls(server) and time.time() < deadline:
+        time.sleep(0.05)
+    assert transcribe(server, b"\0\0" * 10)[0] == 409
+    assert fake_stt.requests == []
+
+
+def test_chat_blocked_during_transcription(server, fake_stt):
+    server.relay.cfg["stt_url"] = fake_stt.url
+    fake_stt.mode = "slow"
+    result = {}
+    t = threading.Thread(target=lambda: result.update(r=transcribe(server, b"\0\0" * 10)), daemon=True)
+    t.start()
+    deadline = time.time() + 5
+    while not fake_stt.requests and time.time() < deadline:
+        time.sleep(0.05)
+    assert post(server, {"conversation": None, "message": "x"})[0] == 409
+    assert transcribe(server, b"\0\0" * 10)[0] == 409
+    fake_stt.release.set()
+    t.join(5)
+    assert result["r"][0] == 200

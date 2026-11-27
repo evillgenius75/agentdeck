@@ -5,6 +5,7 @@
 #include "core/api.h"
 #include "core/approvals.h"
 #include "core/chunked.h"
+#include "core/vad.h"
 #include "core/config.h"
 #include <string>
 #include "core/format.h"
@@ -707,6 +708,46 @@ static void test_hold_released_early_or_reset() {
   TEST_ASSERT_FALSE(h.holding());
 }
 
+// 20 ms frames at 16 kHz: a sine of the given amplitude, or near-silence.
+static Endpointer::Stop feedFor(Endpointer& e, int amplitude, uint32_t ms) {
+  static int16_t frame[320];
+  static uint32_t phase = 0;
+  Endpointer::Stop st = Endpointer::Stop::None;
+  for (uint32_t t = 0; t < ms && st == Endpointer::Stop::None; t += 20) {
+    for (int i = 0; i < 320; i++, phase++)
+      frame[i] = (int16_t)(amplitude * ((phase / 8) % 2 ? 1 : -1) + ((int)(phase * 7919 % 61) - 30));
+    st = e.feed(frame, 320, 20);
+  }
+  return st;
+}
+
+static void test_rms_level() {
+  int16_t a[4] = {1000, -1000, 1000, -1000};
+  TEST_ASSERT_EQUAL_UINT16(1000, rmsLevel(a, 4));
+  TEST_ASSERT_EQUAL_UINT16(0, rmsLevel(a, 0));
+}
+
+static void test_endpointer_stops_after_silence() {
+  Endpointer e;
+  TEST_ASSERT_EQUAL(Endpointer::Stop::None, feedFor(e, 0, 500));     // room noise
+  TEST_ASSERT_FALSE(e.heardSpeech());
+  TEST_ASSERT_EQUAL(Endpointer::Stop::None, feedFor(e, 3000, 1500)); // talking
+  TEST_ASSERT_TRUE(e.heardSpeech());
+  TEST_ASSERT_EQUAL(Endpointer::Stop::None, feedFor(e, 0, 1900));    // a pause < 2 s
+  TEST_ASSERT_EQUAL(Endpointer::Stop::None, feedFor(e, 3000, 500));  // talking again
+  TEST_ASSERT_EQUAL(Endpointer::Stop::Silence, feedFor(e, 0, 2100)); // done
+}
+
+static void test_endpointer_no_speech_and_cap() {
+  Endpointer a;
+  TEST_ASSERT_EQUAL(Endpointer::Stop::None, feedFor(a, 3000, 60));     // a click is not speech
+  TEST_ASSERT_EQUAL(Endpointer::Stop::NoSpeech, feedFor(a, 0, 9000));
+  TEST_ASSERT_FALSE(a.heardSpeech());
+  Endpointer b;
+  TEST_ASSERT_EQUAL(Endpointer::Stop::MaxLength, feedFor(b, 3000, 31000));  // talks non-stop
+  TEST_ASSERT_UINT32_WITHIN(20, Endpointer::kMaxMs, b.elapsedMs());
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -761,5 +802,8 @@ int main() {
   RUN_TEST(test_chunked_errors);
   RUN_TEST(test_hold_to_approve);
   RUN_TEST(test_hold_released_early_or_reset);
+  RUN_TEST(test_rms_level);
+  RUN_TEST(test_endpointer_stops_after_silence);
+  RUN_TEST(test_endpointer_no_speech_and_cap);
   return UNITY_END();
 }

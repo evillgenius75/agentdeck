@@ -7,7 +7,7 @@
 
 namespace relay {
 
-enum class EventKind : uint8_t { Start, Text, Tool, Done, Error };
+enum class EventKind : uint8_t { Start, Text, Tool, Done, Error, Transcript };
 
 struct Event {
   EventKind kind;
@@ -23,6 +23,10 @@ bool busy();
 
 // Queue a message. Returns false if busy or not configured.
 bool send(const char* message);
+// M5d: upload a recording (16 kHz mono s16) for transcription. The buffer
+// must stay valid until a Transcript or Error event arrives. Returns false if
+// busy or not configured.
+bool transcribe(const int16_t* pcm, size_t samples);
 // Abort the reply in progress (the relay kills its claude process).
 void cancel();
 // Forget the conversation id: the next message starts a new conversation.
