@@ -51,6 +51,7 @@ Usage:
   agentdeck_relay.py revoke-hook NAME
   agentdeck_relay.py add-project NAME PATH   allow tasks in this folder
   agentdeck_relay.py list-projects | remove-project NAME
+  agentdeck_relay.py add-area PATH | remove-area PATH   every folder inside PATH is a project
   agentdeck_relay.py add-runner NAME          token for another computer's runner
   agentdeck_relay.py list-runners | revoke-runner NAME
 
@@ -843,12 +844,37 @@ def main(argv=None):
         save_config(cfg)
         print("tasks may now run in %s as %r (restart the relay to apply)" % (path, argv[1]))
         return 0
+    if cmd in ("add-area", "remove-area"):
+        if len(argv) != 2:
+            print("usage: agentdeck_relay.py %s PATH   (every folder inside PATH is a project)" % cmd)
+            return 2
+        path = os.path.realpath(os.path.expanduser(argv[1]))
+        cfg = load_config()
+        roots = [r for r in cfg.get("project_roots", []) if isinstance(r, str)]
+        if cmd == "add-area":
+            if not os.path.isdir(path):
+                print("not a folder: %s" % path)
+                return 1
+            if path not in roots:
+                roots.append(path)
+            print("every folder in %s is now a project for tasks (restart the relay to apply)" % path)
+        else:
+            if path not in roots:
+                print("not a project area: %s" % path)
+                return 1
+            roots.remove(path)
+        cfg["project_roots"] = roots
+        save_config(cfg)
+        return 0
     if cmd in ("list-projects", "remove-project"):
         cfg = load_config()
         projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
         if cmd == "list-projects":
-            for name in sorted(projects):
-                print("%s\t%s" % (name, projects[name]))
+            everything = agentdeck_tasks.Tasks(cfg, lambda: "", dict, os.devnull).projects()
+            for name in sorted(everything):
+                print("%s\t%s%s" % (name, everything[name], "" if name in projects else "   (area)"))
+            for r in cfg.get("project_roots", []):
+                print("area: %s" % r)
             return 0
         if len(argv) != 2 or projects.pop(argv[1], None) is None:
             print("no project named %r" % (argv[1] if len(argv) > 1 else ""))

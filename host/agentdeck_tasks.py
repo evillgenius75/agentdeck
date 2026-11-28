@@ -42,6 +42,13 @@ FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-p
                    "bypassPermissions")
 
 
+def area_name(folder):
+    """A project name for a folder in a project area: characters other than
+    letters, digits, . _ - become "-", runs collapse, at most 32 long."""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", folder).strip("-.")[:32].rstrip("-.")
+    return name if name and NAME_RE.match(name) else None
+
+
 def hook_settings(python, hook_path):
     cmd = '"%s" "%s"' % (python, hook_path)
     hooks = {e: [{"hooks": [{"type": "command", "command": cmd, "timeout": 10}]}] for e in STATUS_EVENTS}
@@ -103,8 +110,8 @@ class Tasks:
     def projects(self):
         """Allowed projects: name -> folder. Named ones from "projects", plus
         every folder directly inside a "project_roots" folder (a project
-        area, e.g. ~/code), named after the folder; a named one wins on a
-        clash. Hidden folders and names that aren't plain are skipped."""
+        area, e.g. ~/code), named after the folder (see area_name); a named
+        one wins on a clash. Hidden folders are skipped."""
         out = {}
         roots = self.cfg.get("project_roots")
         for root in roots if isinstance(roots, list) else []:
@@ -117,8 +124,11 @@ class Tasks:
                 continue
             for name in names:
                 path = os.path.join(root, name)
-                if not name.startswith(".") and NAME_RE.match(name) and os.path.isdir(path):
-                    out.setdefault(name, path)
+                if name.startswith(".") or not os.path.isdir(path):
+                    continue
+                key = area_name(name)   # "Dragon Hoard Game" -> "Dragon-Hoard-Game"
+                if key:
+                    out.setdefault(key, path)
         p = self.cfg.get("projects")
         if isinstance(p, dict):
             out.update(p)

@@ -281,7 +281,8 @@ def test_project_area_lists_subfolders(tmp_path):
     t = agentdeck_tasks.Tasks({"project_roots": [str(area)], "projects": {"site": str(tmp_path / "named")}},
                               lambda: "claude", dict, os.devnull)
     p = t.projects()
-    assert sorted(p) == ["esp32-muse", "site"]               # no hidden, no odd names, no files
+    assert sorted(p) == ["bad-name", "esp32-muse", "site"]   # spaces made safe; no hidden, no files
+    assert p["bad-name"] == str(area / "bad name")
     assert p["site"] == str(tmp_path / "named")              # a named project wins
     assert t.project_dir("esp32-muse") == str(area / "esp32-muse")
     assert t.project_dir("..") is None and t.project_dir("README.md") is None
@@ -319,3 +320,22 @@ def test_area_cli(env, capsys):
     assert "proj\t%s   (area)" % (env.dir / "code" / "proj") in out and "area: %s" % (env.dir / "code") in out
     assert runner_mod.main(["remove-area", str(env.dir / "code")]) == 0
     assert runner_mod.main(["add-area", str(env.dir / "missing")]) == 1
+
+
+def test_area_names():
+    import agentdeck_tasks
+    assert agentdeck_tasks.area_name("Dragon Hoard Game") == "Dragon-Hoard-Game"
+    assert agentdeck_tasks.area_name("ai-os") == "ai-os"
+    assert agentdeck_tasks.area_name("  weird!!name  ") == "weird-name"
+    assert agentdeck_tasks.area_name("x" * 40) == "x" * 32
+    assert agentdeck_tasks.area_name("!!!") is None and agentdeck_tasks.area_name("..") is None
+
+
+def test_relay_area_cli(env, capsys):
+    (env.dir / "projects" / "My Game").mkdir(parents=True)
+    assert relay.main(["add-area", str(env.dir / "projects")]) == 0
+    capsys.readouterr()
+    assert relay.main(["list-projects"]) == 0
+    out = capsys.readouterr().out
+    assert "My-Game\t%s   (area)" % (env.dir / "projects" / "My Game") in out
+    assert relay.main(["remove-area", str(env.dir / "projects")]) == 0

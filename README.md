@@ -143,7 +143,7 @@ By default `/task` runs on the server that runs the relay. Any other computer wi
    python3 ~/.local/share/agentdeck-runner/agentdeck_runner.py add-area ~/code
    ```
 
-   The device lists up to 16 projects per computer (alphabetically). `list-projects` shows them all; `remove-area` undoes it.
+   Folder names with spaces or other symbols get a safe name ("Dragon Hoard Game" shows as `Dragon-Hoard-Game`). The device lists up to 16 projects per computer (alphabetically). `list-projects` shows them all; `remove-area` undoes it. The server works the same way: `agentdeck_relay.py add-area ~/dev/projects`, then restart the relay.
 
 On the device, `/task` now shows "pick a machine" when more than one is online, then that machine's projects. Tasks run there with that computer's own Claude login and the same rules as on the server: nothing pre-approved, every change asks the device. A computer that's asleep or offline isn't listed; if it drops off mid-task, the card changes to "<name> went offline" after 2 minutes. `agentdeck_runner.py status` shows its setup; `list-runners` and `revoke-runner` on the server manage tokens. A runner token can send cards and ask for approvals (for its own tasks), but can never answer approvals or start tasks.
 
