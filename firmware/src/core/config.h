@@ -13,6 +13,7 @@ constexpr size_t kHostnameLen = 32;
 constexpr size_t kTimezoneLen = 64;
 constexpr size_t kRelayUrlLen = 128;   // chat relay (M5b)
 constexpr size_t kRelayTokenLen = 65;  // up to 64 chars + NUL
+constexpr size_t kModelLen = 41;       // v1.4: model alias or id + NUL
 
 enum class Volume : uint8_t { Off, Low, Medium, High };
 
@@ -37,11 +38,15 @@ struct Config {
   char relayUrl[kRelayUrlLen];      // e.g. "https://server.tailnet.ts.net", "" = chat off
   char relayToken[kRelayTokenLen];
   bool hubEnabled;  // v1.1: keep a stream open to the relay hub (needs relayUrl)
+  char chatModel[kModelLen];  // v1.4: model for chat ("" = the CLI's default)
+  char taskModel[kModelLen];  // v1.4: model last used for a task
 };
 
 // Chat relay settings are accepted only if the URL is http(s) and the token
 // is printable ASCII without spaces. Both may be empty (chat disabled).
 bool validRelayUrl(const char* url);
+// v1.4: a model alias or id: lowercase letters, digits, '.', '-' (or empty).
+bool validModel(const char* m);
 bool validRelayToken(const char* token);
 
 void setDefaults(Config& c);

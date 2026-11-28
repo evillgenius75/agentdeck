@@ -9,6 +9,7 @@
 #include "../audio/mic.h"
 #include "../net/relay_client.h"
 #include "../storage/chatlog.h"
+#include "../storage/config_store.h"
 #include "../storage/logger.h"
 #include <time.h>
 #include "reason.h"
@@ -44,7 +45,7 @@ static void pickHistory(int row);
 // v1.1 tasks (M9): "/task" lists the server's projects in the same panel,
 // then the next message (typed or spoken) starts Claude Code there.
 // v1.3: with several runners online it first lists the machines.
-enum class ListMode : uint8_t { History, Machines, Projects };
+enum class ListMode : uint8_t { History, Machines, Projects, Models };
 static ListMode s_listMode = ListMode::History;
 static lv_obj_t *s_histTitle, *s_histHint;
 static constexpr int kMaxProjects = 16;
@@ -61,6 +62,15 @@ static bool s_taskOp = false;             // a task request is in flight (its er
 static char s_taskIds[8][37];             // tasks started from here (session id = task id)
 static int s_taskNext = 0;
 static void setPlaceholder();
+// v1.4 model choice: the relay's allowed list (fetched once), and whether the
+// list panel is choosing the chat model or this task's model.
+static char s_models[8][41];
+static int s_modelCount = -1;             // -1: not fetched yet
+enum class ModelFor : uint8_t { Chat, Task };
+static ModelFor s_modelFor = ModelFor::Chat;
+static char s_taskModelSend[41] = "";     // model for the task being described ("" = default)
+static void openModels(ModelFor what);
+static void finishTaskSetup();
 static void beginTask();
 
 void build(lv_obj_t* scr) {
@@ -320,7 +330,35 @@ static void renderProjects() {
   }
 }
 
+static const char* currentModel() {
+  return s_modelFor == ModelFor::Chat ? app::config().chatModel : app::config().taskModel;
+}
+
+static void renderModels() {
+  int n = s_modelCount + 1;  // row 0 = Default
+  if (s_histSel >= n) s_histSel = n - 1;
+  if (s_histSel < 0) s_histSel = 0;
+  char buf[64];
+  const char* cur = currentModel();
+  for (int i = 0; i < (int)core::kChatKeep; i++) {
+    bool used = i < n;
+    show(s_histRows[i].root, used);
+    if (!used) continue;
+    const char* name = i == 0 ? "Default" : s_models[i - 1];
+    bool chosen = i == 0 ? !cur[0] : !strcmp(cur, s_models[i - 1]);
+    snprintf(buf, sizeof(buf), "%s%s%s", chosen ? LV_SYMBOL_OK " " : "   ", name,
+             i == 0 ? "   (the computer's own setting)" : "");
+    setText(s_histRows[i].left, buf);
+    selectRow(s_histRows[i], i == s_histSel);
+  }
+  show(s_histEmpty, false);
+}
+
 static void renderHistory() {
+  if (s_listMode == ListMode::Models) {
+    renderModels();
+    return;
+  }
   if (s_listMode == ListMode::Projects) {
     renderProjects();
     return;
@@ -406,16 +444,71 @@ static void onRunners(const char* json) {
 
 static void chooseProject(int row) {
   if (row < 0 || row >= s_projCount || s_runner < 0 || s_runner >= s_runnerCount) return;
-  show(s_hist, false);
   const core::Runner& r = s_runners[s_runner];
   snprintf(s_taskProject, sizeof(s_taskProject), "%s", s_projNames[row]);
   snprintf(s_taskRunner, sizeof(s_taskRunner), "%s", r.name);
   snprintf(s_taskRunnerSend, sizeof(s_taskRunnerSend), "%s", r.legacy ? "" : r.name);
-  char buf[260];
+  openModels(ModelFor::Task);  // v1.4: then pick the model (last one highlighted)
+}
+
+// The model list for chat (/model) or for the task being set up. Fetches the
+// relay's list the first time; an older relay without models skips the step.
+static void openModels(ModelFor what) {
+  s_modelFor = what;
+  if (s_modelCount < 0) {
+    if (relay::busy() || !relay::listModels()) {
+      if (what == ModelFor::Task) finishTaskSetup();
+      else toast("Chat server busy; try again in a moment");
+      return;
+    }
+    show(s_hist, false);
+    s_taskOp = true;
+    setBusy(true);
+    return;  // continues in poll() when the Models event arrives
+  }
+  if (s_modelCount == 0) {  // the relay offers no choice
+    if (what == ModelFor::Task) finishTaskSetup();
+    else addMessage(Kind::Info, "This chat server doesn't offer a model choice.");
+    return;
+  }
+  char title[112];
+  if (what == ModelFor::Task) snprintf(title, sizeof(title), LV_SYMBOL_PLAY " Model for %s on %s", s_taskProject, s_taskRunner);
+  else snprintf(title, sizeof(title), LV_SYMBOL_SETTINGS " Model for chat");
+  showList(ListMode::Models, title, what == ModelFor::Task ? "Press/tap: choose   Backspace: projects" : "Press/tap: choose   Backspace: back");
+  // Highlight the current choice so one Enter keeps it.
+  const char* cur = currentModel();
+  for (int i = 0; i < s_modelCount; i++)
+    if (!strcmp(cur, s_models[i])) s_histSel = i + 1;
+  renderHistory();
+}
+
+static void chooseModel(int row) {
+  if (row < 0 || row > s_modelCount) return;
+  const char* m = row == 0 ? "" : s_models[row - 1];
+  auto& cfg = app::config();
+  if (s_modelFor == ModelFor::Chat) {
+    snprintf(cfg.chatModel, sizeof(cfg.chatModel), "%s", m);
+    config_store::save(cfg);
+    show(s_hist, false);
+    char buf[96];
+    snprintf(buf, sizeof(buf), "Chat now uses %s.", m[0] ? m : "the default model");
+    addMessage(Kind::Info, buf);
+    setPlaceholder();
+    return;
+  }
+  snprintf(cfg.taskModel, sizeof(cfg.taskModel), "%s", m);
+  config_store::save(cfg);
+  finishTaskSetup();
+}
+
+static void finishTaskSetup() {
+  show(s_hist, false);
+  snprintf(s_taskModelSend, sizeof(s_taskModelSend), "%s", s_modelCount > 0 ? app::config().taskModel : "");
+  char buf[300];
   snprintf(buf, sizeof(buf),
-           "New task on %s in %s. Type or speak what Claude should do, then Enter. Anything it wants to change "
-           "asks you here first. Backspace on empty cancels.",
-           s_taskRunner, s_taskProject);
+           "New task on %s in %s (%s). Type or speak what Claude should do, then Enter. Anything it wants to "
+           "change asks you here first. Backspace on empty cancels.",
+           s_taskRunner, s_taskProject, s_taskModelSend[0] ? s_taskModelSend : "default model");
   addMessage(Kind::Info, buf);
   setPlaceholder();
 }
@@ -438,6 +531,10 @@ bool stopTask(const char* sessionId) {
 }
 
 static void pickHistory(int row) {
+  if (s_listMode == ListMode::Models) {
+    chooseModel(row);
+    return;
+  }
   if (s_listMode == ListMode::Projects) {
     chooseProject(row);
     return;
@@ -465,7 +562,7 @@ static void showHelp() {
   }
   char buf[400];
   snprintf(buf, sizeof(buf),
-           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation   /task or the play button: start work in a project",
+           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation   /model: choose the model\n/task or the play button: start work in a project",
            url);
   addMessage(Kind::Info, buf);
 }
@@ -507,7 +604,14 @@ static void setVoice(Voice v) {
 }
 
 static void setPlaceholder() {
-  lv_textarea_set_placeholder_text(s_input, s_taskProject[0] ? "Describe the task; Enter starts it" : "Ask the server...");
+  static char buf[80];
+  if (s_taskProject[0])
+    snprintf(buf, sizeof(buf), "Describe the task (%s); Enter starts it", s_taskModelSend[0] ? s_taskModelSend : "default");
+  else if (app::config().chatModel[0])
+    snprintf(buf, sizeof(buf), "Ask the server (%s)...", app::config().chatModel);
+  else
+    snprintf(buf, sizeof(buf), "Ask the server...");
+  lv_textarea_set_placeholder_text(s_input, buf);
 }
 
 static void startVoice() {
@@ -587,12 +691,17 @@ static void sendInput() {
     beginTask();
     return;
   }
+  if (!strcmp(text, "/model")) {  // v1.4: choose the chat model
+    lv_textarea_set_text(s_input, "");
+    openModels(ModelFor::Chat);
+    return;
+  }
   if (s_taskProject[0]) {  // v1.1: this message starts a task
     if (relay::busy()) {
       toast("Still answering; press the ball to stop");
       return;
     }
-    if (!relay::startTask(s_taskRunnerSend, s_taskProject, text)) {
+    if (!relay::startTask(s_taskRunnerSend, s_taskProject, text, s_taskModelSend)) {
       addMessage(Kind::Error, "Couldn't send the task.");
       return;
     }
@@ -657,6 +766,7 @@ void input(int key, const Nav& nav, uint32_t now) {
   if (historyOpen()) {
     int n = s_listMode == ListMode::Projects   ? s_projCount
             : s_listMode == ListMode::Machines ? s_runnerCount
+            : s_listMode == ListMode::Models   ? s_modelCount + 1
                                                : (int)chatlog::index().size();
     if (nav.steps && n) {
       s_histSel += nav.steps;
@@ -665,7 +775,8 @@ void input(int key, const Nav& nav, uint32_t now) {
     }
     if (nav.press || key == '\r' || key == '\n') pickHistory(s_histSel);
     else if (key == 0x08 || nav.horiz < 0) {
-      if (s_listMode == ListMode::Projects && s_runnerCount > 1) openMachines();  // back to the machines
+      if (s_listMode == ListMode::Models && s_modelFor == ModelFor::Task) openProjects(s_runner);  // back to projects
+      else if (s_listMode == ListMode::Projects && s_runnerCount > 1) openMachines();  // back to the machines
       else show(s_hist, false);
     }
     return;
@@ -775,6 +886,19 @@ void poll(uint32_t now) {
         setBusy(false);
         onRunners(e.text);
         break;
+      case relay::EventKind::Models: {  // v1.4
+        s_taskOp = false;
+        setBusy(false);
+        s_modelCount = 0;
+        const char* t = e.text ? e.text : "";
+        while (*t && s_modelCount < 8) {
+          size_t n = strcspn(t, "\n");
+          snprintf(s_models[s_modelCount++], sizeof(s_models[0]), "%.*s", (int)n, t);
+          t += n + (t[n] == '\n');
+        }
+        openModels(s_modelFor);
+        break;
+      }
       case relay::EventKind::TaskStarted: {
         s_taskOp = false;
         setBusy(false);

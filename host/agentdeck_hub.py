@@ -20,6 +20,7 @@ connected is refused (503), so the hook falls back to the terminal at once.
 State is in memory only. Standard library only.
 """
 import collections
+import re
 import secrets
 import threading
 import time
@@ -94,6 +95,8 @@ class Hub:
         self.version = 0  # bumps on any approval change
         self.last_ts = {}  # session_id -> newest hook timestamp seen
         self.health = None  # (time, dict): the device's latest health report
+        self.usage = None   # (time, host, windows): plan usage limits (v1.4)
+        self.usage_seq = 0
 
     # ---- housekeeping (call with the lock held) ----
     def _tick(self, now):
@@ -212,6 +215,37 @@ class Hub:
                 self.cond.notify_all()
             return 200, a.public(now)
 
+    # ---- plan usage limits (v1.4, from the AgentDeck status line helper) ----
+    def put_usage(self, body, source=None):
+        """{"host"?, "rate_limits": {"five_hour": {"used_percentage", "resets_at"}, ...}}"""
+        if not isinstance(body, dict) or not isinstance(body.get("rate_limits"), dict):
+            return 400, {"error": "rate_limits required"}
+        windows = []
+        for name, w in sorted(body["rate_limits"].items()):
+            if not isinstance(name, str) or not re.match(r"^[a-z0-9_]{1,40}$", name) or not isinstance(w, dict):
+                continue
+            pct = w.get("used_percentage")
+            if isinstance(pct, bool) or not isinstance(pct, (int, float)):
+                continue
+            reset = w.get("resets_at")
+            windows.append({"name": name, "pct": max(0, min(100, int(round(pct)))),
+                            "resets_at": int(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else 0})
+        if not windows:
+            return 400, {"error": "no usable windows"}
+        host = source or body.get("host")
+        host = host[:31] if isinstance(host, str) else ""
+        with self.cond:
+            self.usage = (self.clock(), host, windows[:8])
+            self.usage_seq += 1
+            self.cond.notify_all()
+        return 200, {"ok": True}
+
+    def usage_message(self, now):
+        if self.usage is None:
+            return None
+        t, host, windows = self.usage
+        return {"type": "usage", "age_s": int(now - t), "host": host, "windows": windows}
+
     # ---- device health (v1.1: lets the soak test watch a travelling device) ----
     def put_health(self, body):
         if not isinstance(body, dict):
@@ -267,16 +301,20 @@ class Hub:
                 pending = [a.announce(now) for a in self.approvals.values() if a.decision == "pending"]
                 known = {p["id"] for p in pending}
                 version = self.version
+                usage_seq = self.usage_seq
+                usage = self.usage_message(now)
             write({"type": "reset"})
             for _, age, body in replay:
                 write({"type": "event", "age_ms": int(age * 1000), "event": body})
             for p in pending:
                 write(p)
+            if usage:
+                write(usage)
             last_write = self.clock()
             while not stop():
                 out = []
                 with self.cond:
-                    if self.seq == sent_seq and self.version == version:
+                    if self.seq == sent_seq and self.version == version and self.usage_seq == usage_seq:
                         self.cond.wait(timeout=1.0)
                     now = self.clock()
                     self._tick(now)
@@ -284,6 +322,9 @@ class Hub:
                         if s > sent_seq:
                             out.append({"type": "event", "age_ms": int((now - t) * 1000), "event": b})
                     sent_seq = self.seq
+                    if self.usage_seq != usage_seq:
+                        usage_seq = self.usage_seq
+                        out.append(self.usage_message(now))
                     if self.version != version:
                         version = self.version
                         for a in self.approvals.values():

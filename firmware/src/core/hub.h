@@ -11,10 +11,11 @@
 #include <stdint.h>
 
 #include "api.h"
+#include "usage.h"
 
 namespace core {
 
-enum class HubKind : uint8_t { Unknown, Reset, Event, Approval, ApprovalClosed, Ping };
+enum class HubKind : uint8_t { Unknown, Reset, Event, Approval, ApprovalClosed, Ping, Usage };
 
 struct HubMsg {
   JsonDocument doc;  // keeps the string pointers below valid
@@ -24,6 +25,7 @@ struct HubMsg {
   ApprovalRequest req{}; // Approval (timeoutS = remaining_s, clamped)
   const char* hubId = nullptr;           // Approval, ApprovalClosed
   Decision closed = Decision::Cancelled; // ApprovalClosed
+  Usage usage{};                         // Usage (v1.4)
 };
 
 // Returns false for malformed or invalid lines (ignore them).

@@ -8,6 +8,7 @@
 
 #include "../app/state.h"
 #include "../core/chunked.h"
+#include "../core/config.h"
 #include "../storage/logger.h"
 #include "relay_certs.h"
 
@@ -18,7 +19,7 @@ static constexpr uint32_t kIdleTimeoutMs = 90000;    // no bytes at all for this
 static constexpr uint32_t kTotalTimeoutMs = 200000;  // relay caps a reply at 180 s
 static constexpr size_t kMaxLine = 4096;
 
-enum class Op : uint8_t { Chat, Transcribe, Projects, Runners, StartTask, StopTask };
+enum class Op : uint8_t { Chat, Transcribe, Projects, Runners, StartTask, StopTask, Models };
 
 struct Request {
   Op op;
@@ -263,6 +264,7 @@ static void runRequest(const char* message) {
   else body["conversation"] = nullptr;
   xSemaphoreGive(s_convMutex);
   body["message"] = message;
+  if (app::config().chatModel[0]) body["model"] = app::config().chatModel;  // v1.4
   String json;
   serializeJson(body, json);
 
@@ -396,6 +398,7 @@ static bool runTaskOp(Op op, const char* arg) {
   Client* c = k.c;
   String path = op == Op::Projects  ? "/v1/projects"
                 : op == Op::Runners ? "/v1/runners"
+                : op == Op::Models ? "/v1/models"
                 : op == Op::StartTask ? "/v1/tasks"
                                       : String("/v1/tasks/") + arg;
   const char* method = op == Op::StartTask ? "POST" : op == Op::StopTask ? "DELETE" : "GET";
@@ -405,8 +408,12 @@ static bool runTaskOp(Op op, const char* arg) {
   c->write((const uint8_t*)req.c_str(), req.length());
   bool chunked = false;
   bool notFound = false;
-  if (!readHead(k, chunked, op == Op::Runners ? runnersError : taskError, &notFound)) {
+  if (!readHead(k, chunked, (op == Op::Runners || op == Op::Models) ? runnersError : taskError, &notFound)) {
     c->stop();
+    if (op == Op::Models && notFound) {  // older relay: no model choice
+      push(EventKind::Models, "");
+      return false;
+    }
     if (op == Op::Runners && notFound) {
       logger::printf("[task] relay has no /v1/runners; using /v1/projects");
       return true;
@@ -456,6 +463,15 @@ static bool runTaskOp(Op op, const char* arg) {
     push(EventKind::Projects, names.c_str());
   } else if (op == Op::Runners) {
     push(EventKind::Runners, body.c_str());
+  } else if (op == Op::Models) {
+    String names;
+    for (JsonVariantConst v : d["models"].as<JsonArrayConst>()) {
+      const char* n = v | "";
+      if (!*n || !core::validModel(n)) continue;
+      if (names.length()) names += '\n';
+      names += n;
+    }
+    push(EventKind::Models, names.c_str());
   } else if (op == Op::StartTask) {
     String t = String((const char*)(d["id"] | "")) + "\t" + (const char*)(d["project"] | "") + "\t" +
                (const char*)(d["runner"] | "");
@@ -524,11 +540,13 @@ static bool enqueueText(Op op, const char* text) {
 
 bool listProjects() { return enqueueText(Op::Projects, nullptr); }
 bool listRunners() { return enqueueText(Op::Runners, nullptr); }
+bool listModels() { return enqueueText(Op::Models, nullptr); }
 
-bool startTask(const char* runner, const char* project, const char* prompt) {
+bool startTask(const char* runner, const char* project, const char* prompt, const char* model) {
   if (!project || !*project || !prompt || !*prompt) return false;
   JsonDocument d;
   if (runner && *runner) d["runner"] = runner;
+  if (model && *model) d["model"] = model;
   d["project"] = project;
   d["prompt"] = prompt;
   String body;

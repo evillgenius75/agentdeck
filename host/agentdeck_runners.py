@@ -34,11 +34,12 @@ UUID_RE = agentdeck_tasks.UUID_RE
 
 
 class Runners:
-    def __init__(self, local_name, local_tasks, post_event, clock=time.monotonic):
+    def __init__(self, local_name, local_tasks, post_event, clock=time.monotonic, allowed_models=lambda: None):
         self.local_name = local_name
         self.local = local_tasks          # agentdeck_tasks.Tasks for this machine
         self.post_event = post_event      # callable(body): into the hub's event stream
         self.clock = clock
+        self.allowed_models = allowed_models  # callable -> list of allowed models, or None for any valid one
         self.cond = threading.Condition()
         self.remote = {}                  # name -> {"projects","version","online","queue","conn","lost_at"}
         self.tasks = {}                   # tid -> remote task dict
@@ -129,8 +130,13 @@ class Runners:
         if not isinstance(body, dict):
             return 400, {"error": "malformed JSON"}
         runner = body.get("runner") or self.local_name
+        model = body.get("model") or None
+        allowed = self.allowed_models()
+        if model is not None and (not isinstance(model, str) or not agentdeck_tasks.MODEL_RE.match(model)
+                                  or (allowed is not None and model not in allowed)):
+            return 400, {"error": "that model isn't allowed"}
         if runner == self.local_name:
-            code, resp = self.local.start({k: body.get(k) for k in ("project", "prompt")})
+            code, resp = self.local.start({"project": body.get("project"), "prompt": body.get("prompt"), "model": model})
             if code == 201:
                 resp["runner"] = runner
             return code, resp
@@ -149,12 +155,12 @@ class Runners:
             if running >= agentdeck_tasks.MAX_RUNNING:
                 return 409, {"error": "%d tasks are already running on %s" % (agentdeck_tasks.MAX_RUNNING, runner)}
             tid = str(uuid.uuid4())
-            self.tasks[tid] = {"id": tid, "runner": runner, "project": project, "state": "starting",
+            self.tasks[tid] = {"id": tid, "runner": runner, "project": project, "model": model, "state": "starting",
                                "summary": "", "created": self.clock(), "lost_at": None}
-            r["queue"].append({"type": "start", "task_id": tid, "project": project, "prompt": prompt})
+            r["queue"].append({"type": "start", "task_id": tid, "project": project, "prompt": prompt, "model": model})
             self._prune()
             self.cond.notify_all()
-        return 201, {"id": tid, "project": project, "runner": runner}
+        return 201, {"id": tid, "project": project, "runner": runner, "model": model}
 
     def list(self):
         code, local = self.local.list()
@@ -194,14 +200,14 @@ class Runners:
 
     # ---- internals (lock held) ----
     def _public(self, t):
-        return {"id": t["id"], "runner": t["runner"], "project": t["project"], "state": t["state"],
+        return {"id": t["id"], "runner": t["runner"], "project": t["project"], "model": t.get("model"), "state": t["state"],
                 "age_s": int(self.clock() - t["created"]), "summary": t["summary"]}
 
     def _finish(self, t, state, summary):
         if t.get("stop_requested") and state != "failed":
             state = "stopped"
         t["state"], t["summary"] = state, summary
-        task = types.SimpleNamespace(id=t["id"], project=t["project"], state=state, summary=summary)
+        task = types.SimpleNamespace(id=t["id"], project=t["project"], model=t.get("model"), state=state, summary=summary)
         try:
             self.post_event(agentdeck_tasks.finish_event(task, t["runner"]))
         except Exception:

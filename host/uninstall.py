@@ -29,7 +29,7 @@ def main(argv=None):
     except (ValueError, OSError) as e:
         print("Can't read %s: %s. Nothing was changed." % (path, e))
         return 1
-    new = install.remove_hooks(old)
+    new = install.remove_statusline(install.remove_hooks(old))
     print("Changes to %s:" % path)
     changed = install.show_diff(path, old, new) if os.path.exists(path) else False
     if args.dry_run:

@@ -12,6 +12,8 @@ The full specification is in [docs/PRD.md](docs/PRD.md).
 - **Chat** (`T`). Ask Claude a question; the reply streams onto the screen. Chats run read-only on your server.
 - **Any network** (v1.1). With the hub on your server, cards and approvals reach the device on any Wi-Fi or a phone hotspot, not just at home.
 - **Hotel and airport Wi-Fi** (v1.2). When a network needs a sign-in page, the device says so, and you sign in from your phone through the T-Deck so the network lets the T-Deck online.
+- **Model choice** (v1.4). Pick a cheaper model for chat (`/model`) or for each task.
+- **Usage ring** (v1.4). A ring in the status bar fills with your plan's current-session usage; tap it (or press U) for the breakdown.
 - **Tasks on any computer** (v1.3). Pick which machine runs a task: the server, or a laptop running the AgentDeck runner.
 - **Tasks** (v1.1). `/task` in chat starts Claude Code on your server in a project you've allowed; it shows as a card and asks the device before changing anything.
 - **Voice.** Press Enter on an empty line (or the mic button) and speak. The audio is transcribed on your server, and the text is placed in the input line for you to check before sending.
@@ -114,6 +116,18 @@ The relay also acts as a hub: hooks send cards and approvals to it, and the devi
 
 The relay token is the device's token: only it can receive the stream and answer approvals. Hook tokens can send cards and ask for approvals, but never answer them. If no device is connected, an approval goes straight to the terminal prompt.
 
+## Choosing a model (v1.4)
+
+- **Chat:** type `/model` and pick one; the input line shows it ("Ask the server (haiku)..."). Default means the server's own Claude Code setting.
+- **Tasks:** after you pick the project, a model list appears with your last task model highlighted; Enter keeps it. The card's title shows it, e.g. `website / haiku`.
+- The choices come from the relay (`sonnet, haiku, opus, fable` by default). Change them on the server with `agentdeck_relay.py set-models haiku,sonnet` and restart the relay. Anything else is refused.
+
+## Usage ring (v1.4)
+
+The ring at the left of the status bar fills with your plan's **current session** (5-hour) usage: green under 70%, amber under 90%, red above. Tap it, or press **U** on Home, for every limit with when it resets ("Current session 70%, resets 3:10 PM", "This week (all models) 37%, resets Tue"), and where and how long ago the numbers came from. Crossing 90% shows a warning once.
+
+The numbers come from Claude Code's status line on your computers: `host/install.py` installs `agentdeck_statusline.py` as your status line (only if you don't have one), which also shows `Haiku 5.5 | 5h 70% | wk 37%` in your terminal and sends the limits to the hub at most once a minute. They update whenever you use Claude Code interactively on any computer (tasks run with `claude -p`, which has no status line).
+
 ## Start tasks on any computer (v1.3)
 
 By default `/task` runs on the server that runs the relay. Any other computer with Claude Code can take tasks too, wherever it is, by running the AgentDeck runner. It keeps one outbound connection to the hub, so it works on any network and needs no open ports.
@@ -180,6 +194,8 @@ Then, in chat on the device, type `/task`, pick the project, and type or say wha
 | Home | `D` / `C` | Dismiss the selected done session / clear all done |
 | Home | `M` | Mute alerts for 1 hour (again to unmute) |
 | Home | `W` | Wi-Fi sign-in page helper (v1.2) |
+| Home | `U`, or tap the ring | Usage limits (v1.4) |
+| Chat | `/model` | Choose the chat model (v1.4) |
 | Home | `F` twice within 5 s | Format the SD card (only offered when it can't be read) |
 | Approval | `Y`, or hold Allow 1 s | Allow |
 | Approval | `N`, or tap Deny | Deny |

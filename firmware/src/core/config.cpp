@@ -8,6 +8,18 @@
 
 namespace core {
 
+bool validModel(const char* m) {
+  if (!m) return false;
+  size_t n = strlen(m);
+  if (n >= kModelLen) return false;
+  for (size_t i = 0; i < n; i++) {
+    char ch = m[i];
+    bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ((ch == '.' || ch == '-') && i > 0);
+    if (!ok) return false;
+  }
+  return true;
+}
+
 void setDefaults(Config& c) {
   memset(&c, 0, sizeof(c));
   copyStr(c.hostname, sizeof(c.hostname), "agentdeck");
@@ -111,6 +123,8 @@ bool parseConfig(const char* json, size_t len, Config& c) {
 
   if (o["legacy_status_enabled"].is<bool>()) c.legacyStatusEnabled = o["legacy_status_enabled"];
   if (o["hub_enabled"].is<bool>()) c.hubEnabled = o["hub_enabled"];
+  if (validModel(o["chat_model"] | "")) copyStr(c.chatModel, sizeof(c.chatModel), o["chat_model"] | "");
+  if (validModel(o["task_model"] | "")) copyStr(c.taskModel, sizeof(c.taskModel), o["task_model"] | "");
 
   const char* ru = o["relay"]["url"] | "";
   const char* rt = o["relay"]["token"] | "";
@@ -147,6 +161,8 @@ size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty) {
   doc["screen_timeout_s"] = c.screenTimeoutS;
   doc["legacy_status_enabled"] = c.legacyStatusEnabled;
   doc["hub_enabled"] = c.hubEnabled;
+  doc["chat_model"] = c.chatModel;
+  doc["task_model"] = c.taskModel;
   if (c.relayUrl[0]) {
     doc["relay"]["url"] = c.relayUrl;
     doc["relay"]["token"] = c.relayToken;

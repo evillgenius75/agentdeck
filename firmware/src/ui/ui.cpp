@@ -29,6 +29,7 @@
 #include "port.h"
 #include "reason.h"
 #include "signin.h"
+#include "usage.h"
 #include "settings.h"
 #include "textentry.h"
 #include "wizard.h"
@@ -36,6 +37,8 @@
 #include "widgets.h"
 
 namespace ui {
+
+static void openUsage();  // v1.4, defined below
 
 using core::Session;
 using core::State;
@@ -90,7 +93,7 @@ struct Card {
   lv_obj_t *root, *icon, *spinner, *project, *right, *detail;
 };
 static Card s_cards[core::kMaxSessions];
-static lv_obj_t *s_barTime, *s_barAttn, *s_barMute, *s_barWifi, *s_barBatt, *s_barHub;
+static lv_obj_t *s_barTime, *s_barAttn, *s_barMute, *s_barWifi, *s_barBatt, *s_barHub, *s_barRing;
 static lv_obj_t *s_list, *s_idle, *s_detail;
 static lv_obj_t *s_idleClock, *s_idleDate, *s_idleNet, *s_idleHint;
 static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
@@ -137,6 +140,22 @@ static void buildBar(lv_obj_t* scr) {
   lv_obj_align(s_barMute, LV_ALIGN_RIGHT_MID, -120, 0);
   s_barHub = label(bar, &lv_font_montserrat_14, theme::kMuted);  // v1.1: relay hub stream
   lv_obj_align(s_barHub, LV_ALIGN_RIGHT_MID, -98, 0);
+  // v1.4: plan usage ring (current session), tap for the breakdown.
+  s_barRing = lv_arc_create(bar);
+  lv_obj_set_size(s_barRing, 14, 14);
+  lv_obj_align(s_barRing, LV_ALIGN_RIGHT_MID, -146, 0);
+  lv_arc_set_rotation(s_barRing, 270);
+  lv_arc_set_bg_angles(s_barRing, 0, 360);
+  lv_arc_set_range(s_barRing, 0, 100);
+  lv_arc_set_value(s_barRing, 0);
+  lv_obj_remove_style(s_barRing, nullptr, LV_PART_KNOB);
+  lv_obj_set_style_arc_width(s_barRing, 3, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(s_barRing, 3, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(s_barRing, lv_color_hex(theme::kMuted), LV_PART_MAIN);
+  lv_obj_set_style_pad_all(s_barRing, 0, 0);
+  lv_obj_set_ext_click_area(s_barRing, 12);
+  lv_obj_remove_flag(s_barRing, LV_OBJ_FLAG_SCROLLABLE);
+  onTap(s_barRing, [](int) { openUsage(); });
 }
 
 static void openDetail();
@@ -444,6 +463,30 @@ static void renderBar(uint32_t now) {
   uint32_t wc = !up ? theme::kRed : bars >= 3 ? theme::kGreen : bars >= 2 ? theme::kText : theme::kAmber;
   lv_obj_set_style_text_color(s_barWifi, lv_color_hex(wc), 0);
   setText(s_barWifi, up ? LV_SYMBOL_WIFI : LV_SYMBOL_WIFI "!");
+  {  // v1.4 usage ring: current session, coloured by level; grey when unknown
+    core::Usage u;
+    uint32_t at = 0;
+    static core::Usage last{};
+    if (hub::usage(u, at)) {
+      const core::UsageWindow* w = core::findWindow(u, "five_hour");
+      if (!w && u.n) w = &u.w[0];
+      uint8_t pct = w ? w->pct : 0;
+      lv_arc_set_value(s_barRing, pct);
+      uint8_t lvl = core::usageLevel(pct);
+      lv_obj_set_style_arc_color(s_barRing, lv_color_hex(lvl == 2 ? theme::kRed : lvl == 1 ? theme::kAmber : theme::kGreen),
+                                 LV_PART_INDICATOR);
+      if (const core::UsageWindow* hi = core::crossedHigh(last, u)) {
+        char lb[40], when[24], msg[112];
+        usage::resetText(hi->resetsAt, when, sizeof(when));
+        snprintf(msg, sizeof(msg), LV_SYMBOL_WARNING " %s: %u%% used%s%s", core::windowLabel(hi->name, lb, sizeof(lb)),
+                 (unsigned)hi->pct, when[0] ? ", resets " : "", when);
+        toast(msg);
+      }
+      last = u;
+    } else {
+      lv_arc_set_value(s_barRing, 0);
+    }
+  }
   hub::Status hs = hub::status();
   bool behindPortal = portal::status() == core::NetStatus::Portal;  // v1.2
   lv_obj_set_style_text_color(s_barHub, lv_color_hex(hs == hub::Status::Connected ? theme::kGreen : theme::kAmber), 0);
@@ -737,6 +780,9 @@ static void homeKey(int k, uint32_t now) {
     case 'f':
       formatKey(now);
       break;
+    case 'u':  // v1.4: plan usage limits
+      openUsage();
+      break;
     case 'w':  // v1.2: hotel / airport Wi-Fi sign-in
       setView(View::Overlay);
       signin::open([] { goHome(); });
@@ -761,6 +807,17 @@ static void detailKey(int k, uint32_t now) {
 }
 
 static void power(uint32_t now);
+
+// v1.4: the usage breakdown (ring tap or U on Home), over whatever is showing.
+static void openUsage() {
+  if (s_apprActive || usage::active()) return;
+  View back = s_view;
+  setView(View::Overlay);
+  usage::open([back] {
+    if (back == View::Overlay) setView(View::Overlay);
+    else goHome();
+  });
+}
 
 static void wake(uint32_t now) {
   s_lastActivity = now;
@@ -990,6 +1047,10 @@ static void handleInput(uint32_t now) {
     signin::input(k, nav, now);
     return;
   }
+  if (usage::active()) {
+    usage::input(k, nav, now);
+    return;
+  }
   if (wizard::active()) {
     wizard::input(k, nav, now);
     return;
@@ -1089,6 +1150,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   chat::build(scr);
   textentry::build(scr);
   signin::build(scr);   // v1.2 Wi-Fi sign-in screen, under every prompt
+  usage::build(scr);    // v1.4 usage limits screen
   reason::build(scr);   // under both prompts
   buildOtaModal(scr);  // under the approval modal
   buildModal(scr);
@@ -1135,6 +1197,7 @@ void loop() {
   wizard::render(now);
   settings::render(now);
   signin::render(now);
+  usage::render(now);
   chat::poll(now);
   autoWizard(now);
   renderModal(now);

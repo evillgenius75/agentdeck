@@ -13,6 +13,7 @@ enum class EventKind : uint8_t {
   TaskStarted,  // v1.1: text = "<task id>\t<project>\t<runner>" (v1.3; runner may be "")
   TaskStopped,  // v1.1: text = project
   Runners,      // v1.3: text = GET /v1/runners JSON (see core/runners.h)
+  Models,       // v1.4: text = allowed model names, one per line ("" = none / older relay)
 };
 
 struct Event {
@@ -42,7 +43,9 @@ bool listProjects();
 // presented as one legacy runner named "server".
 bool listRunners();
 // runner: the machine to run on; null/"" runs on the server (v1.1 behaviour).
-bool startTask(const char* runner, const char* project, const char* prompt);
+bool startTask(const char* runner, const char* project, const char* prompt, const char* model = nullptr);
+// v1.4: the models the relay lets the device pick (a Models event).
+bool listModels();
 bool stopTask(const char* taskId);
 
 // Abort the reply in progress (the relay kills its claude process).

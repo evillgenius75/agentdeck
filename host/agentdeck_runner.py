@@ -151,7 +151,8 @@ class Runner:
         kind = msg.get("type")
         if kind == "start":
             tid = msg.get("task_id")
-            code, resp = self.tasks.start({"project": msg.get("project"), "prompt": msg.get("prompt")}, tid=tid)
+            code, resp = self.tasks.start({"project": msg.get("project"), "prompt": msg.get("prompt"),
+                                           "model": msg.get("model")}, tid=tid)
             if code == 201:
                 log("task %s started in %s" % (tid[:8], msg.get("project")))
                 self.hub.request("POST", "/api/v1/runner/tasks/" + tid, {"state": "running"})

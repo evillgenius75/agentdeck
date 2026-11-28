@@ -7,6 +7,8 @@
 #pragma once
 #include <stdint.h>
 
+#include "../core/usage.h"
+
 namespace hub {
 
 enum class Status : uint8_t { Off, Connecting, Connected };
@@ -17,5 +19,9 @@ Status status();
 // Decisions that couldn't be delivered since the last call (the UI toasts
 // "answer in the terminal"; the hook falls back on its own).
 uint32_t takeSendFailures();
+
+// v1.4: the latest plan usage limits the hub sent (valid=false if none yet).
+// receivedMs is when they arrived (millis), for "updated N min ago".
+bool usage(core::Usage& out, uint32_t& receivedMs);
 
 }  // namespace hub

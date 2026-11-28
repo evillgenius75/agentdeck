@@ -40,6 +40,25 @@ bool parseHubLine(const char* line, size_t len, HubMsg& out) {
     out.req.timeoutS = clampApprovalTimeout(rem);
     out.hubId = id;
     out.kind = HubKind::Approval;
+  } else if (!strcmp(type, "usage")) {
+    out.usage = Usage{};
+    for (JsonObjectConst w : o["windows"].as<JsonArrayConst>()) {
+      if (out.usage.n >= kMaxUsageWindows) break;
+      const char* name = w["name"] | "";
+      int64_t pct = w["pct"] | (int64_t)-1;
+      if (!*name || pct < 0) continue;
+      UsageWindow& u = out.usage.w[out.usage.n++];
+      copyStr(u.name, sizeof(u.name), name);
+      u.pct = pct > 100 ? 100 : (uint8_t)pct;
+      int64_t r = w["resets_at"] | (int64_t)0;
+      u.resetsAt = r > 0 ? (uint32_t)r : 0;
+    }
+    if (!out.usage.n) return false;
+    int64_t age = o["age_s"] | (int64_t)0;
+    out.usage.ageS = age < 0 ? 0 : (uint32_t)age;
+    copyStr(out.usage.host, sizeof(out.usage.host), o["host"] | "");
+    out.usage.valid = true;
+    out.kind = HubKind::Usage;
   } else if (!strcmp(type, "approval_closed")) {
     const char* id = o["id"] | "";
     if (!validHubId(id)) return false;

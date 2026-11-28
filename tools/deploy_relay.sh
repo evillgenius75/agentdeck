@@ -12,7 +12,7 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 
 echo "==> copying relay to $HOST"
 ssh -o BatchMode=yes "$HOST" 'mkdir -p ~/.local/share/agentdeck-relay ~/.config/systemd/user && mkdir -p -m 700 ~/.config/agentdeck-relay'
-scp -q "$HERE/host/agentdeck_relay.py" "$HERE/host/agentdeck_hub.py" "$HERE/host/agentdeck_runners.py" "$HERE/host/agentdeck_runner.py" "$HERE/host/agentdeck_tasks.py" "$HERE/host/agentdeck_hook.py" "$HERE/host/agentdeck_stt.py" "$HOST:.local/share/agentdeck-relay/"
+scp -q "$HERE/host/agentdeck_relay.py" "$HERE/host/agentdeck_hub.py" "$HERE/host/agentdeck_runners.py" "$HERE/host/agentdeck_runner.py" "$HERE/host/agentdeck_tasks.py" "$HERE/host/agentdeck_hook.py" "$HERE/host/agentdeck_statusline.py" "$HERE/host/agentdeck_stt.py" "$HOST:.local/share/agentdeck-relay/"
 
 echo "==> speech-to-text service on $HOST"
 ssh -o BatchMode=yes "$HOST" bash -s <<'REMOTE'

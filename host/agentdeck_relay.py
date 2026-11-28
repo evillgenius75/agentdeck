@@ -25,6 +25,7 @@ stream for the device, so it works on any network.
   POST /api/v1/approvals/{id}/decision       device token only
   POST /api/v1/device-health                 device token only (its /health, every 5 min)
   GET  /api/v1/device-health                 hook or device token -> {"age_s", "health"}
+  POST /api/v1/usage {"host","rate_limits"}  hook/runner/device: plan limits (v1.4), streamed to the device
   GET  /api/v1/health                        no auth
 The relay token is the device token. Hook tokens (one per machine) can post
 events and create/poll/cancel approvals, but never read the stream or decide.
@@ -52,6 +53,7 @@ Usage:
   agentdeck_relay.py add-project NAME PATH   allow tasks in this folder
   agentdeck_relay.py list-projects | remove-project NAME
   agentdeck_relay.py add-area PATH | remove-area PATH   every folder inside PATH is a project
+  agentdeck_relay.py set-models a,b,c         models the device may pick (v1.4)
   agentdeck_relay.py add-runner NAME          token for another computer's runner
   agentdeck_relay.py list-runners | revoke-runner NAME
 
@@ -93,6 +95,7 @@ REPLY_TIMEOUT_S = 180
 PING_EVERY_S = 15
 MAX_CONVERSATIONS = 200
 READ_ONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
+DEFAULT_MODELS = ["sonnet", "haiku", "opus", "fable"]   # v1.4: what the device may pick (config "models")
 SYSTEM_PROMPT = ("Your answers are shown on a 320x240 handheld screen: be concise, use plain text, "
                  "no markdown tables or headings.")
 STT_URL = "http://127.0.0.1:8789/transcribe"   # config key "stt_url" overrides
@@ -339,7 +342,8 @@ class Relay:
             os.path.join(config_dir(), "task-hook.json"),
             on_finish=lambda t: self.hub.post_event(agentdeck_tasks.finish_event(t, socket.gethostname())))
 
-        self.runners = agentdeck_runners.Runners(socket.gethostname(), self.tasks, self.hub.post_event)
+        self.runners = agentdeck_runners.Runners(socket.gethostname(), self.tasks, self.hub.post_event,
+                                                 allowed_models=self.models)
 
         def tick():
             while True:
@@ -380,7 +384,18 @@ class Relay:
             return p
         return shutil.which("claude") or p
 
-    def command(self, message, conversation, new):
+    def models(self):
+        m = self.cfg.get("models")
+        return [x for x in m if isinstance(x, str) and agentdeck_tasks.MODEL_RE.match(x)] \
+            if isinstance(m, list) else list(DEFAULT_MODELS)
+
+    def check_model(self, model):
+        """(ok, model or None) for a request's "model": empty means the CLI default."""
+        if model in (None, ""):
+            return True, None
+        return (isinstance(model, str) and model in self.models()), model
+
+    def command(self, message, conversation, new, model=None):
         # --tools limits what exists (read-only); --allowedTools pre-approves those
         # so reads outside ~ (e.g. /etc/os-release) aren't refused by dontAsk.
         args = [self.claude_path(), "-p", "--output-format", "stream-json", "--verbose",
@@ -388,6 +403,8 @@ class Relay:
                 "--allowedTools", READ_ONLY_TOOLS, "--permission-mode", "dontAsk",
                 "--append-system-prompt", SYSTEM_PROMPT]
         args += ["--session-id", conversation] if new else ["--resume", conversation]
+        if model:
+            args += ["--model", model]
         # "--" so a message starting with "-" can never be parsed as an option.
         args += ["--", message]
         return args
@@ -489,9 +506,11 @@ def make_handler(relay):
             path, _, query = self.path.partition("?")
             if path == "/v1/health":
                 return self.send_json(200, {"ok": True, "version": VERSION})
-            if path in ("/v1/projects", "/v1/tasks", "/v1/runners"):
+            if path in ("/v1/projects", "/v1/tasks", "/v1/runners", "/v1/models"):
                 if not self.authorized(("device",)):
                     return
+                if path == "/v1/models":
+                    return self.send_json(200, {"models": relay.models()})
                 if path == "/v1/projects":   # 1.2.x firmware: this machine only
                     return self.send_json(200, {"projects": sorted(relay.tasks.projects())})
                 if path == "/v1/runners":
@@ -573,6 +592,8 @@ def make_handler(relay):
             body = self.read_json()
             if body is None:
                 return
+            if path == "/api/v1/usage":
+                return self.send_json(*relay.hub.put_usage(body, self.runner_name))
             if path == "/api/v1/events":
                 return self.send_json(*relay.hub.post_event(body))
             if path == "/api/v1/approvals":
@@ -629,6 +650,9 @@ def make_handler(relay):
                 return self.send_json(400, {"error": "message required"})
             if len(message) > MAX_MESSAGE_CHARS:
                 return self.send_json(413, {"error": "message too long"})
+            ok, model = relay.check_model(body.get("model"))
+            if not ok:
+                return self.send_json(400, {"error": "that model isn't allowed"})
             conv = body.get("conversation")
             new = conv is None
             if new:
@@ -638,7 +662,7 @@ def make_handler(relay):
             if not relay.busy.acquire(blocking=False):
                 return self.send_json(409, {"error": "busy"})
             try:
-                self.stream(message, conv, new)
+                self.stream(message, conv, new, model)
             finally:
                 relay.busy.release()
 
@@ -677,13 +701,13 @@ def make_handler(relay):
             self.wfile.write((json.dumps(obj) + "\n").encode())
             self.wfile.flush()
 
-        def stream(self, message, conv, new):
+        def stream(self, message, conv, new, model=None):
             env = dict(os.environ)
             env.update(load_env_file())
             env["AGENTDECK_DISABLE"] = "1"  # keep device chats out of the device's session list
             cwd = os.path.expanduser(relay.cfg.get("cwd") or "~")
             try:
-                proc = subprocess.Popen(relay.command(message, conv, new), cwd=cwd, env=env,
+                proc = subprocess.Popen(relay.command(message, conv, new, model), cwd=cwd, env=env,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, start_new_session=True)
             except OSError as e:
@@ -828,6 +852,16 @@ def main(argv=None):
             cfg["hooks"] = hooks
             save_config(cfg)
             sys.stderr.write("revoked %r; restart the relay to apply\n" % argv[1])
+        return 0
+    if cmd == "set-models":
+        names = [m.strip() for m in (argv[1] if len(argv) == 2 else "").split(",") if m.strip()]
+        if not names or not all(agentdeck_tasks.MODEL_RE.match(m) for m in names):
+            print("usage: agentdeck_relay.py set-models sonnet,haiku,opus   (aliases or full model ids)")
+            return 2
+        cfg = load_config()
+        cfg["models"] = names
+        save_config(cfg)
+        print("models the device may pick: %s (restart the relay to apply)" % ", ".join(names))
         return 0
     if cmd == "add-project":
         if len(argv) != 3 or not agentdeck_tasks.NAME_RE.match(argv[1]):

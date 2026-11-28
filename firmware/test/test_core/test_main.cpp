@@ -11,6 +11,7 @@
 #include "core/ota.h"
 #include "core/hub.h"
 #include "core/portal.h"
+#include "core/usage.h"
 #include <math.h>
 #include <vector>
 #include "core/config.h"
@@ -764,6 +765,58 @@ static void test_wifi_qr_escaping() {
   TEST_ASSERT_EQUAL_STRING("", buf);
 }
 
+
+// ---- v1.4 usage limits ---------------------------------------------------------------
+static void test_usage_parse_from_hub() {
+  HubMsg m;
+  const char* line = R"({"type":"usage","age_s":42,"host":"ejv-predator","windows":[{"name":"five_hour","pct":70,"resets_at":1795847400},{"name":"seven_day","pct":37,"resets_at":1796101200},{"name":"","pct":5},{"name":"seven_day_opus","pct":120}]})";
+  TEST_ASSERT_TRUE(parseHubLine(line, strlen(line), m));
+  TEST_ASSERT_EQUAL(HubKind::Usage, m.kind);
+  TEST_ASSERT_TRUE(m.usage.valid);
+  TEST_ASSERT_EQUAL(3, m.usage.n);                    // nameless window skipped
+  TEST_ASSERT_EQUAL(70, findWindow(m.usage, "five_hour")->pct);
+  TEST_ASSERT_EQUAL_UINT32(1796101200, findWindow(m.usage, "seven_day")->resetsAt);
+  TEST_ASSERT_EQUAL(100, findWindow(m.usage, "seven_day_opus")->pct);  // clamped
+  TEST_ASSERT_EQUAL_UINT32(42, m.usage.ageS);
+  TEST_ASSERT_EQUAL_STRING("ejv-predator", m.usage.host);
+  const char* empty = R"({"type":"usage","windows":[]})";
+  TEST_ASSERT_FALSE(parseHubLine(empty, strlen(empty), m));
+}
+
+static void test_usage_labels_and_levels() {
+  char buf[40];
+  TEST_ASSERT_EQUAL_STRING("Current session", windowLabel("five_hour", buf, sizeof buf));
+  TEST_ASSERT_EQUAL_STRING("This week (all models)", windowLabel("seven_day", buf, sizeof buf));
+  TEST_ASSERT_EQUAL_STRING("This week (Opus)", windowLabel("seven_day_opus", buf, sizeof buf));
+  TEST_ASSERT_EQUAL_STRING("This week (Oauth apps)", windowLabel("seven_day_oauth_apps", buf, sizeof buf));
+  TEST_ASSERT_EQUAL(0, usageLevel(69));
+  TEST_ASSERT_EQUAL(1, usageLevel(70));
+  TEST_ASSERT_EQUAL(2, usageLevel(90));
+}
+
+static void test_usage_crossed_high_once() {
+  Usage a{}, b{};
+  a.valid = b.valid = true;
+  a.n = b.n = 1;
+  strcpy(a.w[0].name, "five_hour");
+  strcpy(b.w[0].name, "five_hour");
+  a.w[0].pct = 85;
+  b.w[0].pct = 91;
+  TEST_ASSERT_NOT_NULL(crossedHigh(a, b));            // 85 -> 91: warn
+  TEST_ASSERT_NULL(crossedHigh(b, b));                // still above: no repeat
+  Usage none{};
+  TEST_ASSERT_NOT_NULL(crossedHigh(none, b));         // first numbers already high
+}
+
+static void test_valid_model_names() {
+  TEST_ASSERT_TRUE(validModel(""));
+  TEST_ASSERT_TRUE(validModel("haiku"));
+  TEST_ASSERT_TRUE(validModel("claude-haiku-5-5"));
+  TEST_ASSERT_FALSE(validModel("Haiku"));
+  TEST_ASSERT_FALSE(validModel("-x"));
+  TEST_ASSERT_FALSE(validModel("a b"));
+}
+
 static void test_approval_queue_fifo_and_decide() {
   ApprovalQueue q;
   TEST_ASSERT_NOT_NULL(q.create(areq("s1"), "aaaa", 1000));
@@ -1222,6 +1275,10 @@ int main() {
   RUN_TEST(test_relay_config_round_trip);
   RUN_TEST(test_relay_config_validation);
   RUN_TEST(test_approval_queue_fifo_and_decide);
+  RUN_TEST(test_usage_parse_from_hub);
+  RUN_TEST(test_usage_labels_and_levels);
+  RUN_TEST(test_usage_crossed_high_once);
+  RUN_TEST(test_valid_model_names);
   RUN_TEST(test_probe_classification);
   RUN_TEST(test_wifi_qr_escaping);
   RUN_TEST(test_hub_parse_event_and_reset);

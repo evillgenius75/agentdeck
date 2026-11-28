@@ -32,6 +32,18 @@ Status status() { return s_status; }
 
 uint32_t takeSendFailures() { return s_failures.exchange(0); }
 
+static portMUX_TYPE s_usageMux = portMUX_INITIALIZER_UNLOCKED;
+static core::Usage s_usage{};
+static uint32_t s_usageAt = 0;
+
+bool usage(core::Usage& out, uint32_t& receivedMs) {
+  portENTER_CRITICAL(&s_usageMux);
+  out = s_usage;
+  receivedMs = s_usageAt;
+  portEXIT_CRITICAL(&s_usageMux);
+  return out.valid;
+}
+
 struct Target {
   bool tls;
   String host;
@@ -202,6 +214,13 @@ static void handleLine(const char* line, size_t len) {
       break;
     case core::HubKind::ApprovalClosed:
       approvals::closeFromHub(m.hubId);
+      break;
+    case core::HubKind::Usage:
+      portENTER_CRITICAL(&s_usageMux);
+      s_usage = m.usage;
+      s_usageAt = millis();
+      portEXIT_CRITICAL(&s_usageMux);
+      app::notify(app::Change::Network);
       break;
     default:
       break;

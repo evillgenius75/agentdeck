@@ -240,11 +240,35 @@ def write_config(url, token, existing, kind="agentdeck"):
     return save_config(cfg), cfg
 
 
+STATUSLINE_NAME = "agentdeck_statusline.py"
+
+
+def merge_statusline(settings, command):
+    """v1.4: use the AgentDeck status line (it feeds the device's usage ring)
+    unless you already have a status line of your own; ours is updated in place."""
+    new = json.loads(json.dumps(settings))
+    cur = new.get("statusLine")
+    if cur is None or (isinstance(cur, dict) and STATUSLINE_NAME in str(cur.get("command", ""))):
+        new["statusLine"] = {"type": "command", "command": command}
+    return new
+
+
+def remove_statusline(settings):
+    new = json.loads(json.dumps(settings))
+    cur = new.get("statusLine")
+    if isinstance(cur, dict) and STATUSLINE_NAME in str(cur.get("command", "")):
+        del new["statusLine"]
+    return new
+
+
 def install_hook_file():
     os.makedirs(agentdeck_dir(), exist_ok=True)
     dst = os.path.join(agentdeck_dir(), HOOK_NAME)
     shutil.copy2(os.path.join(HERE, HOOK_NAME), dst)
     os.chmod(dst, os.stat(dst).st_mode | stat.S_IXUSR)
+    sl = os.path.join(agentdeck_dir(), STATUSLINE_NAME)
+    shutil.copy2(os.path.join(HERE, STATUSLINE_NAME), sl)
+    os.chmod(sl, os.stat(sl).st_mode | stat.S_IXUSR)
     return dst
 
 
@@ -316,6 +340,9 @@ def main(argv=None):
     hook_path = os.path.join(agentdeck_dir(), HOOK_NAME)
     approval_timeout = int(existing.get("approval_timeout_s", DEFAULT_APPROVAL_TIMEOUT_S))
     new = merge_hooks(old, hook_command(sys.executable, hook_path), approval_timeout)
+    new = merge_statusline(new, hook_command(sys.executable, os.path.join(agentdeck_dir(), STATUSLINE_NAME)))
+    if isinstance(old.get("statusLine"), dict) and STATUSLINE_NAME not in str(old["statusLine"].get("command", "")):
+        print("Note: you have your own statusLine, so the device's usage ring won't update from this computer.")
 
     print("\nChanges to %s:" % settings_path)
     changed = show_diff(settings_path, old, new)

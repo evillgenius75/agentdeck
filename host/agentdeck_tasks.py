@@ -30,6 +30,7 @@ MAX_PROMPT_CHARS = 2000
 KEEP_FINISHED = 10
 APPROVAL_TIMEOUT_S = 120          # a task can wait longer for you than a terminal session
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,39}$")   # v1.4: an alias (haiku) or a full model id
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # The relay, not Claude, says when a task card is finished: Claude's Stop only
 # means its turn ended (it may have left a background command running, and
@@ -40,6 +41,11 @@ STATUS_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"
                  "Notification"]
 FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
                    "bypassPermissions")
+
+
+def card_title(project, model=None):
+    """The card's title: the project, plus the model when one was chosen."""
+    return ("%s / %s" % (project, model) if model else project)[:47]
 
 
 def area_name(folder):
@@ -60,7 +66,8 @@ def hook_settings(python, hook_path):
 def finish_event(task, host):
     """The hub event that closes a task's card: done with the summary, done
     with "Stopped from the device", or an error with the reason."""
-    body = {"session_id": task.id, "event": "Stop", "project": task.project, "host": host,
+    body = {"session_id": task.id, "event": "Stop", "project": card_title(task.project, getattr(task, "model", None)),
+            "host": host,
             "ts": int(time.time() * 1000)}   # newer than any late hook event, which the hub then drops
     if task.state == "done":
         body["message"] = task.summary or "Finished."
@@ -74,10 +81,11 @@ def finish_event(task, host):
 
 
 class Task:
-    __slots__ = ("id", "project", "prompt", "started", "state", "summary", "proc", "stop_requested")
+    __slots__ = ("id", "project", "prompt", "started", "state", "summary", "proc", "stop_requested", "model")
 
-    def __init__(self, tid, project, prompt, now):
+    def __init__(self, tid, project, prompt, now, model=None):
         self.id = tid
+        self.model = model
         self.project = project
         self.prompt = prompt
         self.started = now
@@ -87,7 +95,7 @@ class Task:
         self.stop_requested = False
 
     def public(self, now):
-        return {"id": self.id, "project": self.project, "state": self.state,
+        return {"id": self.id, "project": self.project, "model": self.model, "state": self.state,
                 "age_s": int(now - self.started), "summary": self.summary}
 
 
@@ -155,8 +163,12 @@ class Tasks:
             json.dump(cfg, f)
         os.replace(tmp, self.hook_config_path)
 
-    def command(self, session_id, prompt):
-        args = [self.claude_path(), "-p", "--output-format", "json",
+    def command(self, session_id, prompt, model=None):
+        args = [self.claude_path(), "-p", "--output-format", "json"]
+        if model:
+            assert MODEL_RE.match(model)
+            args += ["--model", model]
+        args += [
                 "--permission-mode", "manual",
                 "--setting-sources", "project,local",
                 "--settings", json.dumps(hook_settings(self.python, self.hook_path)),
@@ -175,7 +187,9 @@ class Tasks:
         """Start a task. A remote runner passes the hub's task id as `tid`."""
         if not isinstance(body, dict):
             return 400, {"error": "malformed JSON"}
-        name, prompt = body.get("project"), body.get("prompt")
+        name, prompt, model = body.get("project"), body.get("prompt"), body.get("model") or None
+        if model is not None and (not isinstance(model, str) or not MODEL_RE.match(model)):
+            return 400, {"error": "bad model"}
         if not isinstance(prompt, str) or not prompt.strip():
             return 400, {"error": "prompt required"}
         if len(prompt) > MAX_PROMPT_CHARS:
@@ -190,16 +204,16 @@ class Tasks:
                 tid = str(uuid.uuid4())
             elif not UUID_RE.match(tid) or tid in self.tasks:
                 return 400, {"error": "bad task id"}
-            task = Task(tid, name, prompt, self.clock())
+            task = Task(tid, name, prompt, self.clock(), model)
             env = dict(self.base_env())
             for k in ("AGENTDECK_DISABLE", "AGENTDECK_URL", "AGENTDECK_TOKEN"):
                 env.pop(k, None)
             env["AGENTDECK_CONFIG"] = self.hook_config_path
-            env["AGENTDECK_PROJECT"] = name   # card title = project name
+            env["AGENTDECK_PROJECT"] = card_title(name, model)   # "website / haiku"
             if self.host:
                 env["AGENTDECK_HOST"] = self.host
             try:
-                task.proc = subprocess.Popen(self.command(tid, prompt), cwd=cwd, env=env,
+                task.proc = subprocess.Popen(self.command(tid, prompt, model), cwd=cwd, env=env,
                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                              stderr=subprocess.PIPE, start_new_session=True)
             except OSError as e:
@@ -207,7 +221,7 @@ class Tasks:
             self.tasks[tid] = task
             self._prune()
         threading.Thread(target=self._watch, args=(task,), daemon=True).start()
-        return 201, {"id": tid, "project": name}
+        return 201, {"id": tid, "project": name, "model": model}
 
     def stop(self, tid):
         if not isinstance(tid, str) or not UUID_RE.match(tid):

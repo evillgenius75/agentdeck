@@ -258,6 +258,16 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 - FR-13.2 A runner token can post events and create/poll/cancel approvals (its tasks' hook uses it), hold its runner stream and report on its own tasks only. It can't read the device stream, decide approvals or start tasks.
 - FR-13.3 The hub closes a remote task's card itself when the runner reports the end. A start the runner doesn't acknowledge within 15 s, or a task whose runner stays offline for 2 minutes, closes as an error naming the machine.
 
+### FR-14 Model choice (added in v1.4)
+
+- FR-14.1 The relay offers an allow-list of models (`GET /v1/models`, default sonnet, haiku, opus, fable; `set-models`). Chat and task requests may carry `model`; anything off the list (or not matching `^[a-z0-9][a-z0-9.-]*$`) is refused, and runners re-check it. No model means the CLI's default.
+- FR-14.2 The device remembers a chat model (`/model`) and a task model (a step after picking the project, last choice preselected). Task cards show the model in their title.
+
+### FR-15 Usage limits (added in v1.4)
+
+- FR-15.1 `agentdeck_statusline.py`, installed as the Claude Code status line when none is set, forwards the status line's `rate_limits` to the hub at most once a minute (detached, never delaying the terminal). The hub keeps the latest and streams it to the device.
+- FR-15.2 The status bar shows a ring for the current-session percentage (green/amber/red at 70/90%); a tap or U shows every window with its reset time and the data's age and source. Crossing 90% shows one warning.
+
 ## Host integration (Claude Code)
 
 One small host-side program, `agentdeck-hook`, connects Claude Code to the device. Claude Code runs it for each hook event; it reads the event JSON from stdin and calls the device API.
@@ -386,5 +396,6 @@ Build in seven milestones, in order. Each one ends with firmware flashed to the 
 - **v1.1 (done)** Deny with a reason (FR-6.5), relay hub so cards and approvals work on any network (FR-11), tasks started from the device (FR-12).
 - **v1.2 (built) Wi-Fi sign-in pages** Detect captive portals (hotels, airports, airline clubs, coffee shops) and say so on the device; sign in from a phone through a short-lived AgentDeck Wi-Fi network that the T-Deck forwards (NAT), so the portal authorises the T-Deck itself; show the MAC address for hotels that register devices by MAC.
 - **v1.3 (built) Tasks on any computer** Runners on other machines take tasks through the hub (FR-13).
-- **v1.4 LoRa fallback** A gateway board on the server relays compact card states, approval summaries and allow/deny over LoRa (encrypted and authenticated, replay-protected) when the T-Deck has no internet.
+- **v1.4 (built) Model choice and usage ring** (FR-14, FR-15).
+- **v1.5 LoRa fallback** A gateway board on the server relays compact card states, approval summaries and allow/deny over LoRa (encrypted and authenticated, replay-protected) when the T-Deck has no internet.
 - **Later** Mirror mode for the Pi Zero OLED display; per-project mute; support for other agents and CI jobs through the generic events API; "always allow this tool for this session" with an on-device confirmation.
