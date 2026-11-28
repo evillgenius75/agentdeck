@@ -1,8 +1,10 @@
 #include "chat.h"
 
 #include <Arduino.h>
+#include <esp_heap_caps.h>
 
 #include "../app/state.h"
+#include "../core/runners.h"
 #include "../audio/audio.h"
 #include "../audio/mic.h"
 #include "../net/relay_client.h"
@@ -41,13 +43,20 @@ static void pickHistory(int row);
 
 // v1.1 tasks (M9): "/task" lists the server's projects in the same panel,
 // then the next message (typed or spoken) starts Claude Code there.
-enum class ListMode : uint8_t { History, Projects };
+// v1.3: with several runners online it first lists the machines.
+enum class ListMode : uint8_t { History, Machines, Projects };
 static ListMode s_listMode = ListMode::History;
 static lv_obj_t *s_histTitle, *s_histHint;
 static constexpr int kMaxProjects = 16;
 static char s_projNames[kMaxProjects][33];
 static int s_projCount = 0;
 static char s_taskProject[33] = "";       // set: the next message starts a task here
+static core::Runner* s_runners = nullptr;  // v1.3: online runners from the last /task (PSRAM)
+static int s_runnerCount = 0;
+static int s_runner = -1;                 // runner whose projects are listed / chosen
+static char s_taskRunner[33] = "";        // machine the next task runs on (display name)
+static char s_taskRunnerSend[33] = "";    // what startTask sends ("" = the server, older relay)
+static char s_startedRunner[33] = "";     // machine of the task in flight, for the started message
 static bool s_taskOp = false;             // a task request is in flight (its errors aren't chat history)
 static char s_taskIds[8][37];             // tasks started from here (session id = task id)
 static int s_taskNext = 0;
@@ -256,6 +265,23 @@ static void loadConversation(const core::ChatEntry& e, const char* note) {
 
 static bool historyOpen() { return s_hist && visible(s_hist); }
 
+static void renderMachines() {
+  if (s_histSel >= s_runnerCount) s_histSel = s_runnerCount - 1;
+  if (s_histSel < 0) s_histSel = 0;
+  char buf[64];
+  for (int i = 0; i < (int)core::kChatKeep; i++) {
+    bool used = i < s_runnerCount;
+    show(s_histRows[i].root, used);
+    if (!used) continue;
+    const core::Runner& r = s_runners[i];
+    snprintf(buf, sizeof(buf), "%s (%u project%s)", r.name, (unsigned)r.projectCount, r.projectCount == 1 ? "" : "s");
+    setText(s_histRows[i].left, buf);
+    selectRow(s_histRows[i], i == s_histSel);
+  }
+  show(s_histEmpty, s_runnerCount == 0);
+  lv_label_set_text(s_histEmpty, "No machines online.\nStart the AgentDeck runner on a computer.");
+}
+
 static void renderProjects() {
   if (s_histSel >= s_projCount) s_histSel = s_projCount - 1;
   if (s_histSel < 0) s_histSel = 0;
@@ -267,12 +293,23 @@ static void renderProjects() {
     selectRow(s_histRows[i], i == s_histSel);
   }
   show(s_histEmpty, s_projCount == 0);
-  lv_label_set_text(s_histEmpty, "No projects on the server.\nThere: agentdeck_relay.py add-project");
+  bool legacy = s_runner >= 0 && s_runner < s_runnerCount && s_runners[s_runner].legacy;
+  if (legacy || s_runner < 0) {
+    lv_label_set_text(s_histEmpty, "No projects on the server.\nThere: agentdeck_relay.py add-project");
+  } else {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "No projects on %s.", s_runners[s_runner].name);
+    lv_label_set_text(s_histEmpty, buf);
+  }
 }
 
 static void renderHistory() {
   if (s_listMode == ListMode::Projects) {
     renderProjects();
+    return;
+  }
+  if (s_listMode == ListMode::Machines) {
+    renderMachines();
     return;
   }
   const auto& ix = chatlog::index();
@@ -305,31 +342,63 @@ static void openHistory() {
   lv_obj_scroll_to_y(s_histList, 0, LV_ANIM_OFF);
 }
 
-static void openProjects(const char* names) {
-  s_projCount = 0;
-  while (names && *names && s_projCount < kMaxProjects) {
-    size_t n = strcspn(names, "\n");
-    snprintf(s_projNames[s_projCount++], sizeof(s_projNames[0]), "%.*s", (int)n, names);
-    names += n + (names[n] == '\n');
-  }
-  s_listMode = ListMode::Projects;
-  lv_label_set_text(s_histTitle, LV_SYMBOL_PLAY " New task: pick a project");
-  lv_label_set_text(s_histHint, "Press/tap: choose   Backspace: cancel");
+static void showList(ListMode mode, const char* title, const char* hint) {
+  s_listMode = mode;
+  lv_label_set_text(s_histTitle, title);
+  lv_label_set_text(s_histHint, hint);
   s_histSel = 0;
   renderHistory();
   show(s_hist, true);
   lv_obj_scroll_to_y(s_histList, 0, LV_ANIM_OFF);
 }
 
+static void openMachines() {
+  s_runner = -1;
+  showList(ListMode::Machines, LV_SYMBOL_PLAY " New task: pick a machine", "Press/tap: choose   Backspace: cancel");
+}
+
+// List one runner's projects (v1.3; a single runner skips the machine list).
+static void openProjects(int runner) {
+  if (runner < 0 || runner >= s_runnerCount) return;
+  s_runner = runner;
+  const core::Runner& r = s_runners[runner];
+  s_projCount = 0;
+  for (int i = 0; i < r.projectCount && s_projCount < kMaxProjects; i++)
+    snprintf(s_projNames[s_projCount++], sizeof(s_projNames[0]), "%s", r.projects[i]);
+  char title[80];
+  if (r.legacy) snprintf(title, sizeof(title), LV_SYMBOL_PLAY " New task: pick a project");
+  else snprintf(title, sizeof(title), LV_SYMBOL_PLAY " New task on %s", r.name);
+  showList(ListMode::Projects, title,
+           s_runnerCount > 1 ? "Press/tap: choose   Backspace: machines" : "Press/tap: choose   Backspace: cancel");
+}
+
+static void onRunners(const char* json) {
+  if (!s_runners) {
+    s_runners = (core::Runner*)heap_caps_malloc(sizeof(core::Runner) * core::kMaxRunners,
+                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_runners) s_runners = (core::Runner*)malloc(sizeof(core::Runner) * core::kMaxRunners);
+    if (!s_runners) {
+      addMessage(Kind::Error, "Out of memory listing machines.");
+      return;
+    }
+  }
+  s_runnerCount = json ? (int)core::parseRunners(json, strlen(json), s_runners, core::kMaxRunners) : 0;
+  if (s_runnerCount == 1) openProjects(0);
+  else openMachines();  // several, or none (shows "No machines online")
+}
+
 static void chooseProject(int row) {
-  if (row < 0 || row >= s_projCount) return;
+  if (row < 0 || row >= s_projCount || s_runner < 0 || s_runner >= s_runnerCount) return;
   show(s_hist, false);
+  const core::Runner& r = s_runners[s_runner];
   snprintf(s_taskProject, sizeof(s_taskProject), "%s", s_projNames[row]);
-  char buf[200];
+  snprintf(s_taskRunner, sizeof(s_taskRunner), "%s", r.name);
+  snprintf(s_taskRunnerSend, sizeof(s_taskRunnerSend), "%s", r.legacy ? "" : r.name);
+  char buf[260];
   snprintf(buf, sizeof(buf),
-           "New task in %s. Type or speak what Claude should do, then Enter. It runs on the server; anything it "
-           "wants to change asks you here first. Backspace on empty cancels.",
-           s_taskProject);
+           "New task on %s in %s. Type or speak what Claude should do, then Enter. Anything it wants to change "
+           "asks you here first. Backspace on empty cancels.",
+           s_taskRunner, s_taskProject);
   addMessage(Kind::Info, buf);
   setPlaceholder();
 }
@@ -354,6 +423,10 @@ bool stopTask(const char* sessionId) {
 static void pickHistory(int row) {
   if (s_listMode == ListMode::Projects) {
     chooseProject(row);
+    return;
+  }
+  if (s_listMode == ListMode::Machines) {
+    openProjects(row);
     return;
   }
   const auto& ix = chatlog::index();
@@ -482,7 +555,7 @@ static void sendInput() {
       showHelp();
       return;
     }
-    if (relay::busy() || !relay::listProjects()) {
+    if (relay::busy() || !relay::listRunners()) {
       toast("Still answering; press the ball to stop");
       return;
     }
@@ -496,15 +569,18 @@ static void sendInput() {
       toast("Still answering; press the ball to stop");
       return;
     }
-    if (!relay::startTask(s_taskProject, text)) {
+    if (!relay::startTask(s_taskRunnerSend, s_taskProject, text)) {
       addMessage(Kind::Error, "Couldn't send the task.");
       return;
     }
-    char buf[300];
-    snprintf(buf, sizeof(buf), LV_SYMBOL_PLAY " [%s] %s", s_taskProject, text);
+    char buf[340];
+    snprintf(buf, sizeof(buf), LV_SYMBOL_PLAY " [%s: %s] %s", s_taskRunner, s_taskProject, text);
     addMessage(Kind::User, buf);
     s_taskOp = true;
+    snprintf(s_startedRunner, sizeof(s_startedRunner), "%s", s_taskRunner);
     s_taskProject[0] = 0;
+    s_taskRunner[0] = 0;
+    s_taskRunnerSend[0] = 0;
     setPlaceholder();
     lv_textarea_set_text(s_input, "");
     setBusy(true);
@@ -556,14 +632,19 @@ static void sendInput() {
 
 void input(int key, const Nav& nav, uint32_t now) {
   if (historyOpen()) {
-    int n = s_listMode == ListMode::Projects ? s_projCount : (int)chatlog::index().size();
+    int n = s_listMode == ListMode::Projects   ? s_projCount
+            : s_listMode == ListMode::Machines ? s_runnerCount
+                                               : (int)chatlog::index().size();
     if (nav.steps && n) {
       s_histSel += nav.steps;
       renderHistory();
       lv_obj_scroll_to_view(s_histRows[s_histSel].root, LV_ANIM_ON);
     }
     if (nav.press || key == '\r' || key == '\n') pickHistory(s_histSel);
-    else if (key == 0x08 || nav.horiz < 0) show(s_hist, false);
+    else if (key == 0x08 || nav.horiz < 0) {
+      if (s_listMode == ListMode::Projects && s_runnerCount > 1) openMachines();  // back to the machines
+      else show(s_hist, false);
+    }
     return;
   }
   if (nav.steps) {
@@ -593,6 +674,8 @@ void input(int key, const Nav& nav, uint32_t now) {
     if (lv_textarea_get_text(s_input)[0]) lv_textarea_delete_char(s_input);
     else if (s_taskProject[0]) {  // cancel the task being described
       s_taskProject[0] = 0;
+      s_taskRunner[0] = 0;
+      s_taskRunnerSend[0] = 0;
       setPlaceholder();
       addMessage(Kind::Info, "Task cancelled.");
     } else leave();
@@ -660,23 +743,41 @@ void poll(uint32_t now) {
         s_pendingUser = "";
         break;
       }
-      case relay::EventKind::Projects:
+      case relay::EventKind::Projects:  // only from listProjects(), which the UI no longer calls (v1.3)
         s_taskOp = false;
         setBusy(false);
-        openProjects(e.text);
+        break;
+      case relay::EventKind::Runners:
+        s_taskOp = false;
+        setBusy(false);
+        onRunners(e.text);
         break;
       case relay::EventKind::TaskStarted: {
         s_taskOp = false;
         setBusy(false);
+        // "<id>\t<project>\t<runner>" (runner "" from an older relay)
         const char* t = e.text ? e.text : "";
         const char* tab = strchr(t, '\t');
         if (tab && tab - t == 36) {
           snprintf(s_taskIds[s_taskNext], sizeof(s_taskIds[0]), "%.36s", t);
           s_taskNext = (s_taskNext + 1) % 8;
         }
-        char buf[160];
-        snprintf(buf, sizeof(buf), "Task started in %s. It shows as a card on Home; open it and press K to stop it.",
-                 tab ? tab + 1 : "the project");
+        const char* proj = tab ? tab + 1 : "";
+        const char* tab2 = strchr(proj, '\t');
+        int projLen = tab2 ? (int)(tab2 - proj) : (int)strlen(proj);
+        const char* runner = tab2 && tab2[1] ? tab2 + 1 : s_startedRunner;
+        char buf[200];
+        if (!projLen) {
+          proj = "the project";
+          projLen = (int)strlen(proj);
+        }
+        if (runner[0])
+          snprintf(buf, sizeof(buf),
+                   "Task started on %s in %.*s. It shows as a card on Home; open it and press K to stop it.", runner,
+                   projLen, proj);
+        else
+          snprintf(buf, sizeof(buf), "Task started in %.*s. It shows as a card on Home; open it and press K to stop it.",
+                   projLen, proj);
         addMessage(Kind::Info, buf);
         if (!active()) toast(LV_SYMBOL_PLAY " Task started");
         break;

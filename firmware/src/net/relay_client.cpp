@@ -18,7 +18,7 @@ static constexpr uint32_t kIdleTimeoutMs = 90000;    // no bytes at all for this
 static constexpr uint32_t kTotalTimeoutMs = 200000;  // relay caps a reply at 180 s
 static constexpr size_t kMaxLine = 4096;
 
-enum class Op : uint8_t { Chat, Transcribe, Projects, StartTask, StopTask };
+enum class Op : uint8_t { Chat, Transcribe, Projects, Runners, StartTask, StopTask };
 
 struct Request {
   Op op;
@@ -218,7 +218,9 @@ static String requestHead(const Conn& k, const char* path, const char* type, con
 
 // Read the status line and headers. Returns false (after pushing an error) on
 // a timeout or a non-200 status; `onError` maps relay-specific codes first.
-static bool readHead(Conn& k, bool& chunked, const char* (*onError)(int)) {
+// `notFound` (optional) is set on a 404; an `onError` result of "" means the
+// caller handles that code itself (no error event).
+static bool readHead(Conn& k, bool& chunked, const char* (*onError)(int), bool* notFound = nullptr) {
   String line;
   if (!readLine(*k.c, line, k.t0, k.lastByte)) {
     push(EventKind::Error, s_cancel ? "Stopped." : "No answer from the chat server.");
@@ -232,7 +234,12 @@ static bool readHead(Conn& k, bool& chunked, const char* (*onError)(int)) {
     if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) chunked = true;
   }
   if (code >= 200 && code < 300) return true;  // 201 Created for a new task (v1.1)
+  if (notFound) *notFound = code == 404;
   const char* msg = onError ? onError(code) : nullptr;
+  if (msg && !*msg) {
+    logger::printf("[relay] HTTP %d", code);
+    return false;
+  }
   if (!msg) msg = httpError(code);
   char buf[64];
   if (!msg) {
@@ -369,31 +376,46 @@ static void runTranscribe(const uint8_t* audio, size_t bytes) {
 
 static const char* taskError(int code) {
   switch (code) {
-    case 404: return "That project isn't on the server's list (agentdeck_relay.py add-project).";
+    case 404: return "That project isn't on the list, or its machine went offline. Try /task again.";
     case 409: return "Two tasks are already running on the server; stop one first.";
     case 413: return "That task description is too long.";
     default: return nullptr;
   }
 }
 
-static void runTaskOp(Op op, const char* arg) {
+static const char* runnersError(int code) {
+  return code == 404 ? "" : nullptr;  // older relay: readHead stays quiet, we fall back to /v1/projects
+}
+
+// Returns true when GET /v1/runners got a 404 (older relay): the caller then
+// runs Op::Projects with arg "runners" once this connection is gone (two TLS
+// clients wouldn't fit on this task's stack together).
+static bool runTaskOp(Op op, const char* arg) {
   Conn k;
-  if (!openConn(k, "task")) return;
+  if (!openConn(k, "task")) return false;
   Client* c = k.c;
-  String path = op == Op::Projects ? "/v1/projects" : op == Op::StartTask ? "/v1/tasks" : String("/v1/tasks/") + arg;
-  const char* method = op == Op::Projects ? "GET" : op == Op::StartTask ? "POST" : "DELETE";
+  String path = op == Op::Projects  ? "/v1/projects"
+                : op == Op::Runners ? "/v1/runners"
+                : op == Op::StartTask ? "/v1/tasks"
+                                      : String("/v1/tasks/") + arg;
+  const char* method = op == Op::StartTask ? "POST" : op == Op::StopTask ? "DELETE" : "GET";
   size_t len = op == Op::StartTask ? strlen(arg) : 0;
   String req = requestHead(k, path.c_str(), "application/json", "application/json", len, method);
   if (op == Op::StartTask) req += arg;
   c->write((const uint8_t*)req.c_str(), req.length());
   bool chunked = false;
-  if (!readHead(k, chunked, taskError)) {
+  bool notFound = false;
+  if (!readHead(k, chunked, op == Op::Runners ? runnersError : taskError, &notFound)) {
     c->stop();
-    return;
+    if (op == Op::Runners && notFound) {
+      logger::printf("[task] relay has no /v1/runners; using /v1/projects");
+      return true;
+    }
+    return false;
   }
   String body;
   core::ChunkedDecoder dechunk;
-  while (body.length() < 4096) {
+  while (body.length() < 8192) {  // 8 runners x 16 projects fits
     int ch = readByte(*c, k.t0, k.lastByte);
     if (ch < 0) break;
     if (chunked) {
@@ -407,9 +429,23 @@ static void runTaskOp(Op op, const char* arg) {
   JsonDocument d;
   if (deserializeJson(d, body) != DeserializationError::Ok) {
     push(EventKind::Error, "Couldn't read the server's answer.");
-    return;
+    return false;
   }
-  if (op == Op::Projects) {
+  if (op == Op::Projects && !strcmp(arg, "runners")) {  // v1.3 fallback for an older relay
+    JsonDocument out;
+    JsonObject r = out["runners"].add<JsonObject>();
+    r["name"] = "server";
+    r["online"] = true;
+    r["legacy"] = true;
+    JsonArray ps = r["projects"].to<JsonArray>();
+    for (JsonVariantConst v : d["projects"].as<JsonArrayConst>()) {
+      const char* n = v | "";
+      if (*n) ps.add(n);
+    }
+    String json;
+    serializeJson(out, json);
+    push(EventKind::Runners, json.c_str());
+  } else if (op == Op::Projects) {
     String names;
     for (JsonVariantConst v : d["projects"].as<JsonArrayConst>()) {
       const char* n = v | "";
@@ -418,13 +454,17 @@ static void runTaskOp(Op op, const char* arg) {
       names += n;
     }
     push(EventKind::Projects, names.c_str());
+  } else if (op == Op::Runners) {
+    push(EventKind::Runners, body.c_str());
   } else if (op == Op::StartTask) {
-    String t = String((const char*)(d["id"] | "")) + "\t" + (const char*)(d["project"] | "");
+    String t = String((const char*)(d["id"] | "")) + "\t" + (const char*)(d["project"] | "") + "\t" +
+               (const char*)(d["runner"] | "");
     logger::printf("[task] started %s", t.c_str());
     push(EventKind::TaskStarted, t.c_str());
   } else {
     push(EventKind::TaskStopped, d["project"] | "");
   }
+  return false;
 }
 
 static void task(void*) {
@@ -435,7 +475,9 @@ static void task(void*) {
     switch (r->op) {
       case Op::Transcribe: runTranscribe(r->audio, r->bytes); break;
       case Op::Chat: runRequest(r->text); break;
-      default: runTaskOp(r->op, r->text ? r->text : ""); break;
+      default:
+        if (runTaskOp(r->op, r->text ? r->text : "")) runTaskOp(Op::Projects, "runners");  // v1.3 fallback
+        break;
     }
     if (r->text) free(r->text);
     delete r;
@@ -481,10 +523,12 @@ static bool enqueueText(Op op, const char* text) {
 }
 
 bool listProjects() { return enqueueText(Op::Projects, nullptr); }
+bool listRunners() { return enqueueText(Op::Runners, nullptr); }
 
-bool startTask(const char* project, const char* prompt) {
+bool startTask(const char* runner, const char* project, const char* prompt) {
   if (!project || !*project || !prompt || !*prompt) return false;
   JsonDocument d;
+  if (runner && *runner) d["runner"] = runner;
   d["project"] = project;
   d["prompt"] = prompt;
   String body;
