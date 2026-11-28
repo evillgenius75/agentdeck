@@ -375,7 +375,7 @@ Build in seven milestones, in order. Each one ends with firmware flashed to the 
 
 ### Roadmap after v1
 
-- **v1.1** Mirror mode for the Pi Zero OLED display using the same hook program; per-project mute.
-- **v2 LoRa bridge** A LilyGO T3 LoRa32 V1.6.1 running Meshtastic, connected to the host, relays short status messages to the T-Deck over LoRa when it is away from Wi-Fi.
-- **v2** Support for other agents and CI jobs through the generic events API.
-- **v3** Optional voice notes with the onboard mic, and "always allow this tool for this session" with an on-device confirmation.
+- **v1.1 (done)** Deny with a reason (FR-6.5), relay hub so cards and approvals work on any network (FR-11), tasks started from the device (FR-12).
+- **v1.2 Wi-Fi sign-in pages** Detect captive portals (hotels, airports, airline clubs, coffee shops) and say so on the device; sign in from a phone through a short-lived AgentDeck Wi-Fi network that the T-Deck forwards (NAT), so the portal authorises the T-Deck itself; show the MAC address for hotels that register devices by MAC.
+- **v1.3 LoRa fallback** A gateway board on the server relays compact card states, approval summaries and allow/deny over LoRa (encrypted and authenticated, replay-protected) when the T-Deck has no internet.
+- **Later** Mirror mode for the Pi Zero OLED display; per-project mute; support for other agents and CI jobs through the generic events API; "always allow this tool for this session" with an on-device confirmation.
