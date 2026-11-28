@@ -61,6 +61,7 @@ static bool s_taskOp = false;             // a task request is in flight (its er
 static char s_taskIds[8][37];             // tasks started from here (session id = task id)
 static int s_taskNext = 0;
 static void setPlaceholder();
+static void beginTask();
 
 void build(lv_obj_t* scr) {
   s_root = panel(scr);
@@ -106,11 +107,25 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_pad_ver(s_input, 4, 0);
   lv_obj_add_state(s_input, LV_STATE_FOCUSED);
 
+  // Task button (v1.3): same as typing /task.
+  lv_obj_t* tb = lv_obj_create(bar);
+  lv_obj_remove_style_all(tb);
+  lv_obj_set_size(tb, 30, kInputH - 4);
+  lv_obj_align(tb, LV_ALIGN_RIGHT_MID, -70, 0);
+  lv_obj_set_style_radius(tb, 5, 0);
+  lv_obj_set_style_bg_color(tb, lv_color_hex(theme::kCard), 0);
+  lv_obj_set_style_bg_opa(tb, LV_OPA_COVER, 0);
+  lv_obj_remove_flag(tb, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t* ti = label(tb, &lv_font_montserrat_16, theme::kMuted);
+  lv_label_set_text(ti, LV_SYMBOL_PLAY);
+  lv_obj_center(ti);
+  onTap(tb, [](int) { beginTask(); });
+
   // History button (M5e): past conversations.
   lv_obj_t* hb = lv_obj_create(bar);
   lv_obj_remove_style_all(hb);
   lv_obj_set_size(hb, 30, kInputH - 4);
-  lv_obj_align(hb, LV_ALIGN_RIGHT_MID, -68, 0);
+  lv_obj_align(hb, LV_ALIGN_RIGHT_MID, -36, 0);
   lv_obj_set_style_radius(hb, 5, 0);
   lv_obj_set_style_bg_color(hb, lv_color_hex(theme::kCard), 0);
   lv_obj_set_style_bg_opa(hb, LV_OPA_COVER, 0);
@@ -126,7 +141,7 @@ void build(lv_obj_t* scr) {
   s_mic = lv_obj_create(bar);
   lv_obj_remove_style_all(s_mic);
   lv_obj_set_size(s_mic, 30, kInputH - 4);
-  lv_obj_align(s_mic, LV_ALIGN_RIGHT_MID, -34, 0);
+  lv_obj_align(s_mic, LV_ALIGN_RIGHT_MID, -2, 0);
   lv_obj_set_style_radius(s_mic, 5, 0);
   lv_obj_set_style_bg_color(s_mic, lv_color_hex(theme::kCard), 0);
   lv_obj_set_style_bg_opa(s_mic, LV_OPA_COVER, 0);
@@ -138,7 +153,9 @@ void build(lv_obj_t* scr) {
 
   s_spinner = lv_spinner_create(bar);
   lv_obj_set_size(s_spinner, 22, 22);
-  lv_obj_align(s_spinner, LV_ALIGN_RIGHT_MID, -6, 0);
+  // Busy indicator at the right end of the input line (the three buttons
+  // use the bar's right edge).
+  lv_obj_align(s_spinner, LV_ALIGN_RIGHT_MID, -108, 0);
   lv_obj_set_style_arc_width(s_spinner, 3, LV_PART_MAIN);
   lv_obj_set_style_arc_width(s_spinner, 3, LV_PART_INDICATOR);
   lv_obj_set_style_arc_color(s_spinner, lv_color_hex(0x30363D), LV_PART_MAIN);
@@ -446,9 +463,9 @@ static void showHelp() {
     addMessage(Kind::Info, "No chat server set. Settings > Chat server, or send it over USB.");
     return;
   }
-  char buf[300];
+  char buf[400];
   snprintf(buf, sizeof(buf),
-           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation   /task: start work in a project",
+           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation   /task or the play button: start work in a project",
            url);
   addMessage(Kind::Info, buf);
 }
@@ -547,21 +564,27 @@ void cancelVoice() {
   logger::printf("[voice] recording cancelled");
 }
 
+// "/task" or the task button: ask the relay which machines and projects exist.
+static void beginTask() {
+  if (s_voice != Voice::None) return;
+  if (!relay::configured()) {
+    showHelp();
+    return;
+  }
+  if (relay::busy() || !relay::listRunners()) {
+    toast("Still answering; press the ball to stop");
+    return;
+  }
+  s_taskOp = true;
+  lv_textarea_set_text(s_input, "");
+  setBusy(true);
+}
+
 static void sendInput() {
   const char* text = lv_textarea_get_text(s_input);
   if (!text[0]) return;
   if (!strcmp(text, "/task")) {
-    if (!relay::configured()) {
-      showHelp();
-      return;
-    }
-    if (relay::busy() || !relay::listRunners()) {
-      toast("Still answering; press the ball to stop");
-      return;
-    }
-    s_taskOp = true;
-    lv_textarea_set_text(s_input, "");
-    setBusy(true);
+    beginTask();
     return;
   }
   if (s_taskProject[0]) {  // v1.1: this message starts a task

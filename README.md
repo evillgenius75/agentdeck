@@ -189,7 +189,7 @@ Then, in chat on the device, type `/task`, pick the project, and type or say wha
 | Chat | Enter or tap while recording | Stop and transcribe; Backspace discards |
 | Chat | Trackball press or tap on the transcript | Stop a reply |
 | Chat | `/new`, `/history` | New conversation, past conversations |
-| Chat | `/task` | Start a task in a project on the server (v1.1) |
+| Chat | `/task`, or tap ▶ | Start a task: pick a machine, then a project |
 | After a deny | Type or Enter on empty to speak, then Enter | Send Claude the reason; Backspace or Skip sends none |
 | Task card detail | `K`, then `Y` within 5 s | Stop the task |
 | Chat | Backspace on an empty line | Back to Home |
