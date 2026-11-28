@@ -7,7 +7,8 @@ if log:
         f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
                             "agentdeck_config": os.environ.get("AGENTDECK_CONFIG"),
                             "disable": os.environ.get("AGENTDECK_DISABLE"),
-                            "project": os.environ.get("AGENTDECK_PROJECT")}) + "\n")
+                            "project": os.environ.get("AGENTDECK_PROJECT"),
+                            "host": os.environ.get("AGENTDECK_HOST")}) + "\n")
 mode = os.environ.get("FAKE_TASK_MODE", "ok")
 if mode == "sleep":
     time.sleep(60)

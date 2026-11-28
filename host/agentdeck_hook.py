@@ -184,6 +184,10 @@ def project_of(event):
 
 
 def host_name():
+    # v1.3 runners: a task's card shows the runner's name (normally the hostname).
+    override = os.environ.get("AGENTDECK_HOST")
+    if override:
+        return override[:31]
     return socket.gethostname().split(".")[0]
 
 

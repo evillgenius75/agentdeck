@@ -12,6 +12,7 @@ The full specification is in [docs/PRD.md](docs/PRD.md).
 - **Chat** (`T`). Ask Claude a question; the reply streams onto the screen. Chats run read-only on your server.
 - **Any network** (v1.1). With the hub on your server, cards and approvals reach the device on any Wi-Fi or a phone hotspot, not just at home.
 - **Hotel and airport Wi-Fi** (v1.2). When a network needs a sign-in page, the device says so, and you sign in from your phone through the T-Deck so the network lets the T-Deck online.
+- **Tasks on any computer** (v1.3). Pick which machine runs a task: the server, or a laptop running the AgentDeck runner.
 - **Tasks** (v1.1). `/task` in chat starts Claude Code on your server in a project you've allowed; it shows as a card and asks the device before changing anything.
 - **Voice.** Press Enter on an empty line (or the mic button) and speak. The audio is transcribed on your server, and the text is placed in the input line for you to check before sending.
 - **History.** The last 50 conversations are saved on the SD card; `/history` (or the list button) reopens one.
@@ -112,6 +113,31 @@ The relay also acts as a hub: hooks send cards and approvals to it, and the devi
 3. On the device, **S → Hub (any network)** is On by default once a chat server is set. The status bar shows a loop icon: green when connected, amber while connecting.
 
 The relay token is the device's token: only it can receive the stream and answer approvals. Hook tokens can send cards and ask for approvals, but never answer them. If no device is connected, an approval goes straight to the terminal prompt.
+
+## Start tasks on any computer (v1.3)
+
+By default `/task` runs on the server that runs the relay. Any other computer with Claude Code can take tasks too, wherever it is, by running the AgentDeck runner. It keeps one outbound connection to the hub, so it works on any network and needs no open ports.
+
+1. On the server, create a runner token for the computer (use its hostname so cards and the picker match):
+
+   ```bash
+   python3 ~/.local/share/agentdeck-relay/agentdeck_relay.py add-runner ejv-predator
+   ```
+
+   Then restart the relay: `systemctl --user restart agentdeck-relay`.
+2. On that computer, install the runner. It asks for the token and starts a systemd user service:
+
+   ```bash
+   python3 host/agentdeck_runner.py install --hub https://your-server.tailnet.ts.net
+   ```
+
+3. Allow the folders tasks may work in there:
+
+   ```bash
+   python3 ~/.local/share/agentdeck-runner/agentdeck_runner.py add-project website ~/code/website
+   ```
+
+On the device, `/task` now shows "pick a machine" when more than one is online, then that machine's projects. Tasks run there with that computer's own Claude login and the same rules as on the server: nothing pre-approved, every change asks the device. A computer that's asleep or offline isn't listed; if it drops off mid-task, the card changes to "<name> went offline" after 2 minutes. `agentdeck_runner.py status` shows its setup; `list-runners` and `revoke-runner` on the server manage tokens. A runner token can send cards and ask for approvals (for its own tasks), but can never answer approvals or start tasks.
 
 ## Hotel and airport Wi-Fi (v1.2)
 

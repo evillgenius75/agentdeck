@@ -34,6 +34,14 @@ Tasks (v1.1, see agentdeck_tasks.py), device token only:
   POST /v1/tasks {"project","prompt"} -> 201 {"id"}     (runs claude -p there)
   GET  /v1/tasks;  DELETE /v1/tasks/{id}                (list; stop one)
 
+Runners (v1.3, see agentdeck_runners.py): other computers run
+agentdeck_runner.py with a runner token and take tasks from the hub.
+  GET  /v1/runners -> {"runners":[{"name","projects","online"}]}   device token
+  POST /v1/tasks {"runner"?, ...}            no runner: this machine
+  POST /api/v1/runner/hello, GET /api/v1/runner/stream,
+  POST /api/v1/runner/tasks/{id}             runner token (name comes from it)
+A runner token can also do what a hook token does (its tasks' hook uses it).
+
 Usage:
   agentdeck_relay.py init     create config + relay token if missing
   agentdeck_relay.py serve    run the server (systemd runs this)
@@ -43,6 +51,8 @@ Usage:
   agentdeck_relay.py revoke-hook NAME
   agentdeck_relay.py add-project NAME PATH   allow tasks in this folder
   agentdeck_relay.py list-projects | remove-project NAME
+  agentdeck_relay.py add-runner NAME          token for another computer's runner
+  agentdeck_relay.py list-runners | revoke-runner NAME
 
 Files (mode 600, in ~/.config/agentdeck-relay/):
   config.json  {"token", "port", "cwd", "claude"}
@@ -73,8 +83,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agentdeck_hub  # noqa: E402  (v1.1 hub: hooks and device meet here)
 import agentdeck_tasks  # noqa: E402  (v1.1: tasks started from the device)
+import agentdeck_runners  # noqa: E402  (v1.3: tasks on any of your computers)
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
 REPLY_TIMEOUT_S = 180
@@ -327,14 +338,23 @@ class Relay:
             os.path.join(config_dir(), "task-hook.json"),
             on_finish=lambda t: self.hub.post_event(agentdeck_tasks.finish_event(t, socket.gethostname())))
 
+        self.runners = agentdeck_runners.Runners(socket.gethostname(), self.tasks, self.hub.post_event)
+
+        def tick():
+            while True:
+                time.sleep(5)
+                self.runners.tick()
+        threading.Thread(target=tick, daemon=True).start()
+
     def set_hub_url(self, url):
         self.tasks.write_hook_config(url, self.internal_hook_token)
 
-    def role(self, header):
-        """'device', 'hook' or None for an Authorization header. Every token is
-        compared (constant time) so timing doesn't reveal which kind matched."""
+    def identify(self, header):
+        """(role, runner name) for an Authorization header: role is 'device',
+        'hook', 'runner' or None. Every token is compared (constant time) so
+        timing doesn't reveal which kind matched."""
         given = (header or "").encode()
-        found = None
+        found, name = None, None
         if hmac.compare_digest(given, ("Bearer " + self.cfg["token"]).encode()):
             found = "device"
         hooks = self.cfg.get("hooks")
@@ -343,7 +363,15 @@ class Relay:
             if isinstance(tok, str) and len(tok) >= 24 and \
                     hmac.compare_digest(given, ("Bearer " + tok).encode()) and not found:
                 found = "hook"
-        return found
+        runners = self.cfg.get("runners")
+        for rname, tok in (runners.items() if isinstance(runners, dict) else []):
+            if isinstance(tok, str) and len(tok) >= 24 and \
+                    hmac.compare_digest(given, ("Bearer " + tok).encode()) and not found:
+                found, name = "runner", rname
+        return found, name
+
+    def role(self, header):
+        return self.identify(header)[0]
 
     def claude_path(self):
         p = os.path.expanduser(self.cfg.get("claude") or "")
@@ -423,7 +451,8 @@ def make_handler(relay):
             if relay.limiter.blocked(client):
                 self.send_json(429)
                 return False
-            if relay.role(self.headers.get("Authorization")) not in roles:
+            role, self.runner_name = relay.identify(self.headers.get("Authorization"))
+            if role not in roles:
                 relay.limiter.failure(client)
                 self.send_json(401)
                 return False
@@ -459,21 +488,27 @@ def make_handler(relay):
             path, _, query = self.path.partition("?")
             if path == "/v1/health":
                 return self.send_json(200, {"ok": True, "version": VERSION})
-            if path in ("/v1/projects", "/v1/tasks"):
+            if path in ("/v1/projects", "/v1/tasks", "/v1/runners"):
                 if not self.authorized(("device",)):
                     return
-                if path == "/v1/projects":
+                if path == "/v1/projects":   # 1.2.x firmware: this machine only
                     return self.send_json(200, {"projects": sorted(relay.tasks.projects())})
-                return self.send_json(*relay.tasks.list())
+                if path == "/v1/runners":
+                    return self.send_json(*relay.runners.list_runners())
+                return self.send_json(*relay.runners.list())
+            if path == "/api/v1/runner/stream":
+                if self.authorized(("runner",)):
+                    self.ndjson(lambda w: relay.runners.stream(self.runner_name, w))
+                return
             if path == "/api/v1/health":
                 return self.send_json(200, {"ok": True, "version": VERSION, "hub": True,
                                             "devices": relay.hub.devices})
             if path == "/api/v1/sessions":
-                if self.authorized(("hook", "device")):
+                if self.authorized(("hook", "runner", "device")):
                     self.send_json(*relay.hub.sessions())
                 return
             if path == "/api/v1/device-health":
-                if self.authorized(("hook", "device")):
+                if self.authorized(("hook", "runner", "device")):
                     self.send_json(*relay.hub.get_health())
                 return
             if path == "/api/v1/stream":
@@ -481,7 +516,7 @@ def make_handler(relay):
                     self.hub_stream()
                 return
             if path.startswith("/api/v1/approvals/"):
-                if not self.authorized(("hook", "device")):
+                if not self.authorized(("hook", "runner", "device")):
                     return
                 aid = self.approval_id()
                 if not aid:
@@ -494,10 +529,10 @@ def make_handler(relay):
             if self.path.startswith("/v1/tasks/"):
                 if not self.authorized(("device",)):
                     return
-                return self.send_json(*relay.tasks.stop(self.path.split("?")[0][len("/v1/tasks/"):]))
+                return self.send_json(*relay.runners.stop(self.path.split("?")[0][len("/v1/tasks/"):]))
             if not self.path.startswith("/api/v1/approvals/"):
                 return self.send_json(404, {"error": "not found"})
-            if not self.authorized(("hook", "device")):
+            if not self.authorized(("hook", "runner", "device")):
                 return
             aid = self.approval_id()
             if not aid:
@@ -505,6 +540,16 @@ def make_handler(relay):
             self.send_json(*relay.hub.cancel_approval(aid))
 
         def hub_post(self, path):
+            if path == "/api/v1/runner/hello" or path.startswith("/api/v1/runner/tasks/"):
+                if not self.authorized(("runner",)):
+                    return
+                body = self.read_json()
+                if body is None:
+                    return
+                if path == "/api/v1/runner/hello":
+                    return self.send_json(*relay.runners.hello(self.runner_name, body))
+                return self.send_json(*relay.runners.report(
+                    self.runner_name, path[len("/api/v1/runner/tasks/"):], body))
             if path == "/api/v1/device-health":
                 if not self.authorized(("device",)):
                     return
@@ -522,7 +567,7 @@ def make_handler(relay):
                 if body is not None:
                     self.send_json(*relay.hub.decide(aid, body))
                 return
-            if not self.authorized(("hook", "device")):
+            if not self.authorized(("hook", "runner", "device")):
                 return
             body = self.read_json()
             if body is None:
@@ -533,16 +578,19 @@ def make_handler(relay):
                 return self.send_json(*relay.hub.create_approval(body))
             self.send_json(404, {"error": "not found"})
 
-        def hub_stream(self):
+        def ndjson(self, run):
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
             try:
-                relay.hub.stream(self.write_line)
+                run(self.write_line)
             except (BrokenPipeError, ConnectionResetError, OSError):
-                pass  # the device went away; it reconnects
+                pass  # the device or runner went away; it reconnects
+
+        def hub_stream(self):
+            self.ndjson(relay.hub.stream)
 
         def do_POST(self):
             path = self.path.split("?")[0]
@@ -553,7 +601,7 @@ def make_handler(relay):
                     return
                 body = self.read_json()
                 if body is not None:
-                    self.send_json(*relay.tasks.start(body))
+                    self.send_json(*relay.runners.start(body))
                 return
             if path == "/v1/transcribe":
                 return self.transcribe()
@@ -735,6 +783,30 @@ def main(argv=None):
         return 0
     if cmd == "token":
         print(load_config()["token"])
+        return 0
+    if cmd in ("add-runner", "revoke-runner", "list-runners"):
+        cfg = load_config()
+        runners = cfg.get("runners") if isinstance(cfg.get("runners"), dict) else {}
+        if cmd == "list-runners":
+            for name in sorted(runners):
+                print(name)
+            return 0
+        if len(argv) != 2 or not re.match(r"^[A-Za-z0-9._-]{1,32}$", argv[1]):
+            print("usage: agentdeck_relay.py %s NAME   (the computer's name, e.g. its hostname)" % cmd)
+            return 2
+        if cmd == "add-runner":
+            runners[argv[1]] = _new_token()
+            cfg["runners"] = runners
+            save_config(cfg)
+            print(runners[argv[1]])
+            sys.stderr.write("runner token for %r saved; restart the relay to use it\n" % argv[1])
+        else:
+            if runners.pop(argv[1], None) is None:
+                print("no runner named %r" % argv[1])
+                return 1
+            cfg["runners"] = runners
+            save_config(cfg)
+            sys.stderr.write("revoked %r; restart the relay to apply\n" % argv[1])
         return 0
     if cmd in ("add-hook", "revoke-hook"):
         if len(argv) != 2 or not re.match(r"^[A-Za-z0-9._-]{1,32}$", argv[1]):

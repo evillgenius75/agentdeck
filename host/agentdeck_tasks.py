@@ -86,8 +86,9 @@ class Task:
 
 class Tasks:
     def __init__(self, cfg, claude_path, base_env, hook_config_path, hook_path=None,
-                 python=sys.executable, clock=time.monotonic, on_finish=None):
+                 python=sys.executable, clock=time.monotonic, on_finish=None, host=None):
         self.cfg = cfg
+        self.host = host                    # card host for this machine's tasks (runner name)
         self.on_finish = on_finish          # callable(task): post the card's final state
         self.claude_path = claude_path      # callable -> path
         self.base_env = base_env            # callable -> dict
@@ -140,7 +141,8 @@ class Tasks:
             now = self.clock()
             return 200, {"tasks": [t.public(now) for t in sorted(self.tasks.values(), key=lambda t: t.started)]}
 
-    def start(self, body):
+    def start(self, body, tid=None):
+        """Start a task. A remote runner passes the hub's task id as `tid`."""
         if not isinstance(body, dict):
             return 400, {"error": "malformed JSON"}
         name, prompt = body.get("project"), body.get("prompt")
@@ -154,13 +156,18 @@ class Tasks:
         with self.lock:
             if sum(1 for t in self.tasks.values() if t.state == "running") >= MAX_RUNNING:
                 return 409, {"error": "%d tasks are already running" % MAX_RUNNING}
-            tid = str(uuid.uuid4())
+            if tid is None:
+                tid = str(uuid.uuid4())
+            elif not UUID_RE.match(tid) or tid in self.tasks:
+                return 400, {"error": "bad task id"}
             task = Task(tid, name, prompt, self.clock())
             env = dict(self.base_env())
             for k in ("AGENTDECK_DISABLE", "AGENTDECK_URL", "AGENTDECK_TOKEN"):
                 env.pop(k, None)
             env["AGENTDECK_CONFIG"] = self.hook_config_path
             env["AGENTDECK_PROJECT"] = name   # card title = project name
+            if self.host:
+                env["AGENTDECK_HOST"] = self.host
             try:
                 task.proc = subprocess.Popen(self.command(tid, prompt), cwd=cwd, env=env,
                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
