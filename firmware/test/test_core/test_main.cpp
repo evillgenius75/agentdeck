@@ -19,6 +19,7 @@
 #include "core/alerts.h"
 #include "core/wav.h"
 #include "core/session_store.h"
+#include "core/runners.h"
 
 using namespace core;
 
@@ -1151,6 +1152,71 @@ static void test_ota_healthy_rule() {
   TEST_ASSERT_TRUE(otaHealthy(90000, false));
 }
 
+// ---- v1.3 runners ---------------------------------------------------------------
+
+static void test_runners_parse_basic() {
+  const char* j =
+      "{\"runners\":[{\"name\":\"ejv-p1g4\",\"projects\":[\"sandbox\",\"agentdeck\"],\"online\":true},"
+      "{\"name\":\"ejv-predator\",\"projects\":[],\"online\":true}]}";
+  Runner r[4];
+  TEST_ASSERT_EQUAL(2, parseRunners(j, strlen(j), r, 4));
+  TEST_ASSERT_EQUAL_STRING("ejv-p1g4", r[0].name);
+  TEST_ASSERT_EQUAL(2, r[0].projectCount);
+  TEST_ASSERT_EQUAL_STRING("sandbox", r[0].projects[0]);
+  TEST_ASSERT_EQUAL_STRING("agentdeck", r[0].projects[1]);
+  TEST_ASSERT_FALSE(r[0].legacy);
+  TEST_ASSERT_EQUAL_STRING("ejv-predator", r[1].name);
+  TEST_ASSERT_EQUAL(0, r[1].projectCount);
+}
+
+static void test_runners_skip_offline_and_invalid() {
+  const char* j =
+      "{\"runners\":[{\"name\":\"off\",\"projects\":[\"a\"],\"online\":false},"
+      "{\"projects\":[\"a\"],\"online\":true},{\"name\":\"\",\"online\":true},42,\"x\","
+      "{\"name\":\"ok\",\"projects\":[\"\",7,null,\"p\"]},"
+      "{\"name\":\"legacy\",\"projects\":[\"q\"],\"legacy\":true}]}";
+  Runner r[8];
+  TEST_ASSERT_EQUAL(2, parseRunners(j, strlen(j), r, 8));
+  TEST_ASSERT_EQUAL_STRING("ok", r[0].name);  // "online" missing counts as online
+  TEST_ASSERT_EQUAL(1, r[0].projectCount);
+  TEST_ASSERT_EQUAL_STRING("p", r[0].projects[0]);
+  TEST_ASSERT_TRUE(r[1].legacy);
+}
+
+static void test_runners_caps_and_truncation() {
+  std::string j = "{\"runners\":[";
+  for (int i = 0; i < 5; i++) {
+    if (i) j += ",";
+    j += "{\"name\":\"r" + std::to_string(i) + "\",\"projects\":[";
+    for (int k = 0; k < 20; k++) j += (k ? ",\"p" : "\"p") + std::to_string(k) + "\"";
+    j += "]}";
+  }
+  j += "]}";
+  Runner r[3];
+  TEST_ASSERT_EQUAL(3, parseRunners(j.c_str(), j.size(), r, 3));
+  TEST_ASSERT_EQUAL(kMaxRunnerProjects, r[2].projectCount);
+  TEST_ASSERT_EQUAL_STRING("p15", r[2].projects[15]);
+
+  // 31 ASCII bytes then a 2-byte character: 33 bytes don't fit in 32, so the
+  // character is dropped whole rather than split.
+  std::string longName(31, 'a');
+  longName += "\xC3\xA9";
+  std::string j2 = "{\"runners\":[{\"name\":\"" + longName + "\",\"projects\":[\"" + longName + "\"]}]}";
+  TEST_ASSERT_EQUAL(1, parseRunners(j2.c_str(), j2.size(), r, 3));
+  TEST_ASSERT_EQUAL(31, strlen(r[0].name));
+  TEST_ASSERT_EQUAL(31, strlen(r[0].projects[0]));
+}
+
+static void test_runners_malformed() {
+  Runner r[2];
+  TEST_ASSERT_EQUAL(0, parseRunners("not json", 8, r, 2));
+  TEST_ASSERT_EQUAL(0, parseRunners("{}", 2, r, 2));
+  TEST_ASSERT_EQUAL(0, parseRunners("{\"runners\":{}}", 14, r, 2));
+  TEST_ASSERT_EQUAL(0, parseRunners("{\"runners\":[]}", 14, r, 2));
+  TEST_ASSERT_EQUAL(0, parseRunners(nullptr, 0, r, 2));
+  TEST_ASSERT_EQUAL(0, parseRunners("{\"runners\":[{\"name\":\"a\"}]}", 26, r, 0));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -1230,5 +1296,9 @@ int main() {
   RUN_TEST(test_ota_flow_confirm_and_decline);
   RUN_TEST(test_ota_flow_timeout_and_failure);
   RUN_TEST(test_ota_healthy_rule);
+  RUN_TEST(test_runners_parse_basic);
+  RUN_TEST(test_runners_skip_offline_and_invalid);
+  RUN_TEST(test_runners_caps_and_truncation);
+  RUN_TEST(test_runners_malformed);
   return UNITY_END();
 }

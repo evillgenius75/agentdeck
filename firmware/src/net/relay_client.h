@@ -10,8 +10,9 @@ namespace relay {
 enum class EventKind : uint8_t {
   Start, Text, Tool, Done, Error, Transcript,
   Projects,     // v1.1: text = project names, one per line ("" = none)
-  TaskStarted,  // v1.1: text = "<task id>\t<project>"
+  TaskStarted,  // v1.1: text = "<task id>\t<project>\t<runner>" (v1.3; runner may be "")
   TaskStopped,  // v1.1: text = project
+  Runners,      // v1.3: text = GET /v1/runners JSON (see core/runners.h)
 };
 
 struct Event {
@@ -36,7 +37,12 @@ bool transcribe(const uint8_t* adpcm, size_t bytes);
 // a task there (its approvals come to the device like any session), or stop
 // one. Results arrive as Projects / TaskStarted / TaskStopped or Error events.
 bool listProjects();
-bool startTask(const char* project, const char* prompt);
+// v1.3: list the online runners (machines) and their projects as a Runners
+// event. An older relay without /v1/runners (404) falls back to /v1/projects,
+// presented as one legacy runner named "server".
+bool listRunners();
+// runner: the machine to run on; null/"" runs on the server (v1.1 behaviour).
+bool startTask(const char* runner, const char* project, const char* prompt);
 bool stopTask(const char* taskId);
 
 // Abort the reply in progress (the relay kills its claude process).
