@@ -31,8 +31,13 @@ KEEP_FINISHED = 10
 APPROVAL_TIMEOUT_S = 120          # a task can wait longer for you than a terminal session
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# The relay, not Claude, says when a task card is finished: Claude's Stop only
+# means its turn ended (it may have left a background command running, and
+# claude -p keeps going until that's done), and SessionEnd would remove the
+# card seconds after exit. So the hook reports progress, and on_finish posts
+# the final Stop when the process really exits (see Tasks.__init__).
 STATUS_EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
-                 "Notification", "Stop", "StopFailure", "SessionEnd"]
+                 "Notification"]
 FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
                    "bypassPermissions")
 
@@ -43,6 +48,22 @@ def hook_settings(python, hook_path):
     hooks["PermissionRequest"] = [{"hooks": [{"type": "command", "command": cmd,
                                               "timeout": APPROVAL_TIMEOUT_S + 30}]}]
     return {"hooks": hooks}
+
+
+def finish_event(task, host):
+    """The hub event that closes a task's card: done with the summary, done
+    with "Stopped from the device", or an error with the reason."""
+    body = {"session_id": task.id, "event": "Stop", "project": task.project, "host": host,
+            "ts": int(time.time() * 1000)}   # newer than any late hook event, which the hub then drops
+    if task.state == "done":
+        body["message"] = task.summary or "Finished."
+    elif task.state == "stopped":
+        body["message"] = "Stopped from the device."
+    elif task.state == "timed_out":
+        body["error"] = "Stopped after %d minutes (time limit)." % (TASK_TIMEOUT_S // 60)
+    else:
+        body["error"] = "Task failed" + (": " + task.summary if task.summary else ".")
+    return body
 
 
 class Task:
@@ -65,8 +86,9 @@ class Task:
 
 class Tasks:
     def __init__(self, cfg, claude_path, base_env, hook_config_path, hook_path=None,
-                 python=sys.executable, clock=time.monotonic):
+                 python=sys.executable, clock=time.monotonic, on_finish=None):
         self.cfg = cfg
+        self.on_finish = on_finish          # callable(task): post the card's final state
         self.claude_path = claude_path      # callable -> path
         self.base_env = base_env            # callable -> dict
         self.hook_config_path = hook_config_path
@@ -138,6 +160,7 @@ class Tasks:
             for k in ("AGENTDECK_DISABLE", "AGENTDECK_URL", "AGENTDECK_TOKEN"):
                 env.pop(k, None)
             env["AGENTDECK_CONFIG"] = self.hook_config_path
+            env["AGENTDECK_PROJECT"] = name   # card title = project name
             try:
                 task.proc = subprocess.Popen(self.command(tid, prompt), cwd=cwd, env=env,
                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -206,3 +229,8 @@ class Tasks:
                 state = "stopped"
             task.state, task.summary = state, summary
             self._prune()
+        if self.on_finish:
+            try:
+                self.on_finish(task)
+            except Exception:
+                pass

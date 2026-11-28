@@ -186,6 +186,7 @@ void input(int key, const input::Trackball& tb) {
   if (tb.left) for (int i = 0; i < tb.left; i++) lv_textarea_cursor_left(s_ta);
   if (tb.right) for (int i = 0; i < tb.right; i++) lv_textarea_cursor_right(s_ta);
   if (key <= 0) return;
+  if (uint32_t until = approvals::extendReason(s_id)) s_until = until;  // typing keeps it open
   bool empty = lv_textarea_get_text(s_ta)[0] == 0;
   if (key == '\r' || key == '\n') {
     if (s_voice == Voice::Listening) audio::mic::stop();
@@ -215,6 +216,8 @@ void tick(uint32_t now) {
   char buf[12];
   snprintf(buf, sizeof(buf), "%ld s", (long)((left + 999) / 1000));
   setText(s_time, buf);
+  if (s_voice != Voice::None)  // speaking or transcribing counts as typing
+    if (uint32_t until = approvals::extendReason(s_id)) s_until = until;
   if (s_voice == Voice::Listening && audio::mic::state() == audio::mic::State::Stopped) finishVoice();
 }
 

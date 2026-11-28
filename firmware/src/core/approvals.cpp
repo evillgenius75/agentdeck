@@ -98,12 +98,30 @@ Approval* ApprovalQueue::decide(const char* id, bool allow, uint32_t nowMs) {
   a->decision = allow ? Decision::Allow : Decision::Deny;
   a->decidedMs = nowMs;
   if (!allow) {
-    uint32_t left = a->remainingMs(nowMs) + kReasonSlackMs;
-    a->reasonOpen = true;
-    a->reasonUntilMs = nowMs + (left < kReasonWindowMs ? left : kReasonWindowMs);
+    // How long the hook (or hub) can still take the answer, from now.
+    uint32_t left = a->remainingMs(nowMs);
+    if (a->hub) left = left > kHubDecisionMarginMs ? left - kHubDecisionMarginMs : 0;
+    else left += kReasonSlackMs;
+    if (left >= 1000) {  // otherwise too late for a reason: plain deny now
+      a->reasonOpen = true;
+      a->reasonLimitMs = nowMs + left;
+      a->reasonUntilMs = nowMs + (left < kReasonWindowMs ? left : kReasonWindowMs);
+    }
   }
   version_++;
   return a;
+}
+
+uint32_t ApprovalQueue::extendReason(const char* id, uint32_t nowMs) {
+  for (auto& a : slots_) {
+    if (!a.used || strcmp(a.id, id) != 0) continue;
+    if (!a.reasonOpen || (int32_t)(nowMs - a.reasonUntilMs) >= 0) return 0;
+    uint32_t want = nowMs + kReasonTypingMs;
+    if ((int32_t)(want - a.reasonLimitMs) > 0) want = a.reasonLimitMs;
+    if ((int32_t)(want - a.reasonUntilMs) > 0) a.reasonUntilMs = want;
+    return a.reasonUntilMs;
+  }
+  return 0;
 }
 
 bool ApprovalQueue::setReason(const char* id, const char* text, uint32_t nowMs) {

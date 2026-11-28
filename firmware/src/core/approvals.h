@@ -25,8 +25,10 @@ constexpr uint32_t kKeyGuardMs = 500;         // FR-6.1
 // window closes (reason sent, skipped or timed out), but never past the
 // approval's own timeout + kReasonSlackMs, so the hook's deadline is never hit.
 constexpr size_t kReasonLen = 201;            // 200 bytes + NUL (UTF-8 safe truncation)
-constexpr uint32_t kReasonWindowMs = 20000;
-constexpr uint32_t kReasonSlackMs = 2000;
+constexpr uint32_t kReasonWindowMs = 20000;   // to start typing
+constexpr uint32_t kReasonTypingMs = 15000;   // each keypress keeps it open this much longer
+constexpr uint32_t kReasonSlackMs = 2000;     // LAN: the hook polls until timeout + 5 s
+constexpr uint32_t kHubDecisionMarginMs = 8000;  // hub: close early so the decision (TLS POST) lands before the hub's expiry
 constexpr size_t kHubIdLen = 33;              // v1.1: hub approval ids are 32 hex chars
 
 enum class Decision : uint8_t { Pending, Allow, Deny, Expired, Cancelled };
@@ -60,6 +62,7 @@ struct Approval {
   bool logged;           // decision written to the SD log
   bool reasonOpen;       // deny decided, reason window still open
   uint32_t reasonUntilMs;
+  uint32_t reasonLimitMs;  // the window can never be extended past this
   char message[kReasonLen];  // optional deny reason
   bool hub;              // v1.1: from the relay hub; the decision is POSTed back there
   char hubId[kHubIdLen];
@@ -102,6 +105,9 @@ class ApprovalQueue {
   // Attach a deny reason while the window is open, or close it without one
   // (text == nullptr or ""). Returns false if the window isn't open.
   bool setReason(const char* id, const char* text, uint32_t nowMs);
+  // Typing: keep the window open kReasonTypingMs longer (never past its limit).
+  // Returns the new close time, or 0 if the window isn't open.
+  uint32_t extendReason(const char* id, uint32_t nowMs);
 
   // DELETE from the host (answered in the terminal). Pending only.
   Approval* cancel(const char* id, uint32_t nowMs);

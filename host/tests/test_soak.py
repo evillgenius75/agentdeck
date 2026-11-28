@@ -21,7 +21,7 @@ TOKEN = "soaktesttoken1234567890"
 
 HEALTH = {"version": "1.0.0", "uptime_s": 3600, "free_heap": 150000, "min_free_heap": 120000,
           "largest_free_block": 90000, "free_psram": 7000000, "rssi": -55, "reset_reason": "poweron",
-          "pending_approvals": 0}
+          "pending_approvals": 0, "hub": "connected"}
 
 
 class FakeDeck:
@@ -29,6 +29,7 @@ class FakeDeck:
         self.requests = []   # (method, path, auth, body)
         self.lock = threading.Lock()
         self.next_id = 0
+        self.health_age = 3
         deck = self
 
         class H(BaseHTTPRequestHandler):
@@ -44,6 +45,8 @@ class FakeDeck:
                     return self._send(200, HEALTH)
                 if self.headers.get("Authorization") != "Bearer " + TOKEN:
                     return self._send(401, {"error": "unauthorized"})
+                if method == "GET" and self.path == "/api/v1/device-health":
+                    return self._send(200, {"age_s": deck.health_age, "health": HEALTH})
                 if method == "POST" and self.path == "/api/v1/events":
                     return self._send(200, {"ok": True})
                 if method == "POST" and self.path == "/api/v1/approvals":
@@ -234,7 +237,7 @@ def test_report_heap_drop_over_10_percent_fails(tmp_path):
     write_csv(p, healthy(heap_at=lambda m: 150000 if m <= 60 else int(150000 - 20000 * m / total)))
     r = report(p)
     assert r.returncode == 1
-    assert "FAIL" in r.stdout and "below the 1-hour value" in r.stdout
+    assert "FAIL" in r.stdout and "free heap fell" in r.stdout
 
 
 def test_report_reboot_fails_and_shows_reset_reason(tmp_path):
@@ -245,7 +248,7 @@ def test_report_reboot_fails_and_shows_reset_reason(tmp_path):
     write_csv(p, s)
     r = report(p)
     assert r.returncode == 1
-    assert "REBOOT" in r.stdout and "task_wdt" in r.stdout and "1 reboot" in r.stdout
+    assert "REBOOT (crash)" in r.stdout and "task_wdt" in r.stdout and "1 reboot" in r.stdout
 
 
 def test_report_offline_rows_are_not_reboots(tmp_path):
@@ -262,8 +265,84 @@ def test_report_under_one_hour_fails(tmp_path):
     p = tmp_path / "h.csv"
     write_csv(p, [(m, 100 + m * 60, 150000, "poweron") for m in range(0, 50, 5)])
     r = report(p)
-    assert r.returncode == 1 and "1 h" in r.stdout
+    assert r.returncode == 1 and "1 h of data" in r.stdout
 
 
 def test_report_missing_file_fails(tmp_path):
     assert report(tmp_path / "nope.csv").returncode == 1
+
+
+def test_hub_gets_events_and_approvals_device_gets_health(tmp_path):
+    dev, hub = FakeDeck(), FakeDeck()
+    try:
+        s = soak.Soak(soak.Deck(dev.url, TOKEN, timeout=2), str(tmp_path / "h.csv"), approval_hold_s=0,
+                      sleep=lambda x: None, hub=soak.Deck(hub.url, TOKEN, timeout=2))
+        s.health_once()
+        s.events_once()
+        assert s.approval_once()
+        assert dev.requests == []                       # the device may be anywhere: all via the hub
+        paths = [p for m, p, a, b in hub.requests]
+        assert paths[0] == "/api/v1/device-health"
+        assert paths.count("/api/v1/events") == 3 and "/api/v1/approvals" in paths
+        row = read_csv(tmp_path / "h.csv")[0]
+        assert row["hub"] == "connected" and row["free_heap"] == "150000"
+    finally:
+        dev.close()
+        hub.close()
+
+
+def test_load_hub(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"targets": [{"url": "http://dev:8080", "token": "d"},
+                                           {"url": "https://hub.ts.net/", "token": "h", "kind": "hub"}]}))
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(cfg))
+    assert soak.load_hub() == {"url": "https://hub.ts.net", "token": "h"}
+    monkeypatch.delenv("AGENTDECK_URL", raising=False)
+    monkeypatch.delenv("AGENTDECK_TOKEN", raising=False)
+    assert soak.load_target()["url"] == "http://dev:8080"   # the device, never the hub
+
+
+def test_report_fails_when_hub_mostly_down(tmp_path):
+    p = tmp_path / "h.csv"
+    write_csv(p, healthy())
+    rows = read_csv(p)
+    for i, r in enumerate(rows):
+        r["hub"] = "connecting" if i % 10 == 0 else "connected"
+    with open(p, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=soak.FIELDS)
+        w.writeheader()
+        w.writerows(rows)
+    r = report(p)
+    assert r.returncode == 1 and "hub stream down" in r.stdout
+
+
+def test_stale_hub_health_is_an_offline_row(tmp_path):
+    hub = FakeDeck()
+    hub.health_age = 3600
+    try:
+        s = soak.Soak(soak.Deck("http://127.0.0.1:9", TOKEN, timeout=1), str(tmp_path / "h.csv"),
+                      approval_hold_s=0, sleep=lambda x: None, hub=soak.Deck(hub.url, TOKEN, timeout=2))
+        assert s.health_once()["free_heap"] == ""
+    finally:
+        hub.close()
+
+
+def test_report_power_restart_is_not_a_failure(tmp_path):
+    p = tmp_path / "h.csv"
+    s = healthy()
+    i = len(s) // 2
+    s = s[:i] + [(m, 30 + (m - s[i][0]) * 60, h, "power_on") for m, up, h, rr in s[i:]]
+    write_csv(p, s)
+    r = report(p)
+    assert r.returncode == 0, r.stdout
+    assert "restart (normal)" in r.stdout and "PASS" in r.stdout
+
+
+def test_report_heap_leak_within_a_stretch_fails(tmp_path):
+    p = tmp_path / "h.csv"
+    s = healthy(days=2)
+    i = len(s) // 2   # restart halfway; the second stretch leaks
+    s = s[:i] + [(m, 30 + (m - s[i][0]) * 60, 150000 - (m - s[i][0]) * 20, "power_on") for m, up, h, rr in s[i:]]
+    write_csv(p, s)
+    r = report(p)
+    assert r.returncode == 1 and "within a stretch" in r.stdout

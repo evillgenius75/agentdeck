@@ -106,6 +106,10 @@ bool setReason(const char* id, const char* text) {
   return ok;
 }
 
+uint32_t extendReason(const char* id) {
+  return app::withAll([&](core::SessionStore&, core::ApprovalQueue& q) { return q.extendReason(id, app::nowMs()); });
+}
+
 struct LogEntry {
   char line[768];  // summary (160) + reason (200) + the rest
 };

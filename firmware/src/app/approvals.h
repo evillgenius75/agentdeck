@@ -28,6 +28,9 @@ bool closeFromHub(const char* hubId);
 // From the UI after a deny: attach a reason for Claude (v1.1), or close the
 // window with nullptr/"". Returns false once the window has closed.
 bool setReason(const char* id, const char* text);
+// While typing a reason: keep its window open longer. Returns the new close
+// time (app::nowMs clock) or 0 if it has closed.
+uint32_t extendReason(const char* id);
 
 // From the UI task: expire overdue approvals and append resolved ones to the
 // SD decision log (FR-6.4). Call about once a second.

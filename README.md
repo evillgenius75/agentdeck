@@ -7,9 +7,11 @@ The full specification is in [docs/PRD.md](docs/PRD.md).
 ## Features
 
 - **Status cards.** Up to 8 sessions, sorted by urgency: approval, waiting, error, working, done, idle. Each card shows the project, the machine (`host | detail`), elapsed time and the last tool or message. Select a card for details.
-- **Approvals.** When Claude Code asks permission, the device shows the request with a countdown. Allow it with **Y** or a **1 s hold** on Allow; deny it with **N** or a tap on Deny. A tap never approves. If you don't answer, or anything goes wrong, nothing is decided and the terminal prompt is used as usual.
+- **Approvals.** When Claude Code asks permission, the device shows the request with a countdown. Allow it with **Y** or a **1 s hold** on Allow; deny it with **N** or a tap on Deny. A tap never approves. If you don't answer, or anything goes wrong, nothing is decided and the terminal prompt is used as usual. After a deny you can type or say why ("use the staging database"), and Claude gets that reason so it can change course.
 - **Alerts.** A different tone for waiting, approval, done and error, plus a flashing border. Quiet hours and a 1-hour mute are available.
 - **Chat** (`T`). Ask Claude a question; the reply streams onto the screen. Chats run read-only on your server.
+- **Any network** (v1.1). With the hub on your server, cards and approvals reach the device on any Wi-Fi or a phone hotspot, not just at home.
+- **Tasks** (v1.1). `/task` in chat starts Claude Code on your server in a project you've allowed; it shows as a card and asks the device before changing anything.
 - **Voice.** Press Enter on an empty line (or the mic button) and speak. The audio is transcribed on your server, and the text is placed in the input line for you to check before sending.
 - **History.** The last 50 conversations are saved on the SD card; `/history` (or the list button) reopens one.
 - **Touch.** Swipe to scroll, tap to open. Approvals still need Y or a 1 s hold.
@@ -88,6 +90,38 @@ Then give the device the relay URL and relay token (`agentdeck_relay.py token` o
 
 Chats run `claude -p` in the server's home folder with read and web tools only. The relay only resumes conversations it created, handles one chat at a time, and stops a reply after 180 s. Audio is transcribed in memory and never stored.
 
+## Away from home: the hub (v1.1)
+
+The relay also acts as a hub: hooks send cards and approvals to it, and the device keeps one connection open to it, so everything works wherever the device has internet. Set it up once:
+
+1. On the server, create a hook token for each computer that runs Claude Code (it prints the token; it isn't shown again):
+
+   ```bash
+   python3 ~/.local/share/agentdeck-relay/agentdeck_relay.py add-hook laptop
+   ```
+
+   Restart the relay afterwards (`systemctl --user restart agentdeck-relay`). `list-hooks` and `revoke-hook NAME` manage them.
+2. On each computer, point the hook at the hub:
+
+   ```bash
+   python3 host/install.py --hub
+   ```
+
+   It asks for the hub URL (the same Funnel URL the device uses for chat) and that computer's hook token. `install.py --remove-hub` goes back to the local device.
+3. On the device, **S → Hub (any network)** is On by default once a chat server is set. The status bar shows a loop icon: green when connected, amber while connecting.
+
+The relay token is the device's token: only it can receive the stream and answer approvals. Hook tokens can send cards and ask for approvals, but never answer them. If no device is connected, an approval goes straight to the terminal prompt.
+
+## Tasks from the device (v1.1)
+
+Allow the folders tasks may work in, on the server:
+
+```bash
+python3 ~/.local/share/agentdeck-relay/agentdeck_relay.py add-project website ~/code/website
+```
+
+Then, in chat on the device, type `/task`, pick the project, and type or say what to do. Claude Code runs on the server in that folder with the normal tools, but with nothing pre-approved: every change asks the device first, and no answer means no. The task shows as a card (host = your server); open it and press **K**, then **Y**, to stop it. At most 2 tasks run at once, each for up to 30 minutes. Tasks use only the project's own Claude Code settings plus AgentDeck's hook, not your personal ones.
+
 ## Keys and touch
 
 | Where | Input | Action |
@@ -107,6 +141,9 @@ Chats run `claude -p` in the server's home folder with read and web tools only. 
 | Chat | Enter or tap while recording | Stop and transcribe; Backspace discards |
 | Chat | Trackball press or tap on the transcript | Stop a reply |
 | Chat | `/new`, `/history` | New conversation, past conversations |
+| Chat | `/task` | Start a task in a project on the server (v1.1) |
+| After a deny | Type or Enter on empty to speak, then Enter | Send Claude the reason; Backspace or Skip sends none |
+| Task card detail | `K`, then `Y` within 5 s | Stop the task |
 | Chat | Backspace on an empty line | Back to Home |
 
 Approvals and keypresses are ignored for the first 500 ms after a prompt appears, so a key already held down can't answer it.
@@ -181,7 +218,7 @@ The device makes outbound connections only for:
 
 - **NTP** (`pool.ntp.org`, `time.google.com`) for the clock.
 - **mDNS** on the local network, to advertise `agentdeck.local`.
-- **HTTPS to your own chat relay**, only when one is configured, checked against built-in root certificates. Chat messages and voice recordings go there and nowhere else.
+- **HTTPS to your own chat relay**, only when one is configured, checked against built-in root certificates. Chat messages, voice recordings, the hub stream, decisions and task requests go there and nowhere else.
 
 There is no telemetry. Everything else is inbound: the hook and tools call the device on your LAN. The device API is plain HTTP, so keep it on a trusted network.
 
@@ -189,6 +226,7 @@ There is no telemetry. Everything else is inbound: the hook and tools call the d
 
 - **Wizard can't connect.** Check the password, and that the network is 2.4 GHz (the T-Deck has no 5 GHz Wi-Fi).
 - **Device not found at `agentdeck.local`.** Some networks block mDNS. Use the IP address shown on the idle screen and in **S → Device info**, and rerun `host/install.py` with it.
+- **Cards don't arrive away from home.** Check the hub icon in the status bar, `curl https://<your-funnel-url>/api/v1/health` (it shows `"devices": 1` while the device is connected), and that `install.py --hub` was run on that computer.
 - **Hook does nothing.** Check `~/.agentdeck/hook.log` on that computer, and that `curl http://agentdeck.local:8080/api/v1/health` answers. Rerun `host/install.py` if the token changed.
 - **Factory reset** (**S → Factory reset**, confirm with Y) erases Wi-Fi, settings, the relay setting and the pairing token. Afterwards, rerun `host/install.py` on each computer and set the chat server again.
 - **"Couldn't reach the chat server."** On the server: `systemctl --user status agentdeck-relay` and `tailscale funnel status`. Funnel needs the `--operator` step above.
@@ -200,7 +238,7 @@ There is no telemetry. Everything else is inbound: the hook and tools call the d
 
 ## Soak test
 
-`tools/soak.py` runs on a server for a week: it records device health every 5 minutes, sends events for 3 fake sessions every minute, and every 10 minutes creates an approval and cancels it (it never decides one).
+`tools/soak.py` runs on a server for a week: it records device health every 5 minutes, sends events for 3 fake sessions every minute, and every 10 minutes creates an approval and cancels it (it never decides one). When the server's hook config has a hub, events and approvals go through the hub, and the report also fails if the device's hub connection was down in more than 5% of samples.
 
 ```bash
 python3 tools/soak.py install --host my-server

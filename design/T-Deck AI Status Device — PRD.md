@@ -210,6 +210,7 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 - FR-6.2 Must expire an approval after its `timeout_s` (default 60 s) and report `expired`.
 - FR-6.3 Must never approve anything without a deliberate physical action: the Y key or a 1 s hold on the Allow button. A tap never approves. There is no "always allow" on the device in v1.
 - FR-6.4 Must log each decision (time, project, tool, summary, decision, and `via`: key or touch) to the SD card.
+- FR-6.5 Deny with a reason (added in v1.1): after a deny, the device offers a short window to type or speak a reason; the hook passes it to Claude as the deny message ("Denied from AgentDeck: <reason>"). The window never runs past the approval's timeout plus 2 s, so a late deny can't become "no decision". A reason can never turn a deny into an allow.
 
 ### FR-7 Input
 
@@ -237,6 +238,17 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 - FR-10.5 Approvals and alerts take priority over the chat screen; a reply that finishes while chat is hidden shows a toast.
 - FR-10.6 Voice questions (added in M5d): Enter on an empty line, or the mic button, records from the built-in microphone (ES7210, MIC1, 16 kHz). Recording stops on Enter or a tap, after 2 s of silence, or at 30 s; Backspace discards it, and an approval arriving cancels it. The audio is compressed on the device as it is recorded (IMA ADPCM, 4:1) into a PSRAM buffer that exists only while a recording is held, and goes only to the user's relay (`POST /v1/transcribe`), which transcribes it on the server (faster-whisper, English) without storing it. Recordings are never written to the SD card. The transcript is placed in the input line to check before Enter sends it. Voice never decides an approval.
 - FR-10.7 Chat history (added in M5e): conversations are saved on the device's SD card only (`/agentdeck/chats/`, one file per conversation plus an index), keeping the last 50. Opening chat after a reboot continues the most recent conversation; `/history` or the list button shows past conversations by date and first question, and picking one shows it and continues it. Without an SD card, chat works without history.
+
+### FR-11 Hub (added in v1.1)
+
+- FR-11.1 The relay also serves the device's event and approval API as a hub. Hooks configured with a hub target send there instead of to the LAN device; the device keeps one HTTPS stream open to the relay, receives a replay of recent events and pending approvals on connect, and sends decisions back.
+- FR-11.2 The relay token is the device token: only it may read the stream or decide. Each computer gets its own hook token, which can post events and create, poll and cancel approvals but never decide.
+- FR-11.3 An approval created while no device is connected is refused, so the terminal prompt appears at once. Each approval can be decided once, and never after it expires. Hub state is in memory only.
+
+### FR-12 Tasks (added in v1.1)
+
+- FR-12.1 `/task` in chat lists the projects allowed on the server (`agentdeck_relay.py add-project`), then starts `claude -p` there with the normal tools, nothing pre-approved, and only project settings plus AgentDeck's hook. Every permission request goes to the device through the hub; no answer means denied. Skipping permissions is never used.
+- FR-12.2 A task is an ordinary session card (its id is the task id). K then Y on its detail screen stops it. At most 2 tasks run at once, each for at most 30 minutes.
 
 ## Host integration (Claude Code)
 
@@ -285,7 +297,7 @@ One small host-side program, `agentdeck-hook`, connects Claude Code to the devic
 | NFR-6 | Recovery | A hardware watchdog reboots a hung device within 10 s; it boots back to a usable state. | Forced hang test |
 | NFR-7 | Security | Mutating endpoints need the bearer token; it is compared in constant time; failed attempts are rate-limited to 5 per minute per IP. | API tests |
 | NFR-8 | Security | The device never stores or shows full tool input beyond the 1 KB truncated, masked detail. | Code review + test |
-| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10), including voice recordings for transcription (FR-10.6), which the relay does not store. No telemetry. | Packet capture |
+| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10), including voice recordings for transcription (FR-10.6), which the relay does not store, and the hub stream, decisions and task requests (FR-11, FR-12). No telemetry. | Packet capture |
 | NFR-10 | Power | On battery with screen timeout 60 s: at least 8 h of normal use. Screen dims to 30% after 30 s idle. | Battery run-down test |
 | NFR-11 | Code quality | Firmware builds with no warnings at `-Wall`; core logic (session store, API parsing, config) is free of Arduino and hardware calls so it runs in native unit tests. | CI build |
 

@@ -7,6 +7,7 @@
 
 #include <atomic>
 
+#include "../api/server.h"
 #include "../app/approvals.h"
 #include "../app/state.h"
 #include "../core/chunked.h"
@@ -20,6 +21,8 @@ static constexpr uint32_t kConnectTimeoutMs = 12000;
 static constexpr uint32_t kIdleTimeoutMs = 45000;   // the hub pings every 15 s
 static constexpr uint32_t kMaxBackoffMs = 30000;
 static constexpr size_t kMaxLine = 4096;
+static constexpr uint32_t kHealthEveryMs = 5 * 60 * 1000;  // soak test reads it from the hub (v1.1)
+static constexpr uint32_t kFirstHealthMs = 20 * 1000;
 
 static std::atomic<Status> s_status{Status::Off};
 static std::atomic<uint32_t> s_failures{0};
@@ -159,6 +162,24 @@ static void sendDecisions(const Target& t) {
   }
 }
 
+// v1.1: the same document as GET /api/v1/health, so the relay (and the
+// soak test) can see the device wherever it is.
+static void sendHealth(const Target& t) {
+  JsonDocument d;
+  api::writeHealth(d);
+  String body;
+  serializeJson(d, body);
+  Conn k;
+  int code = 0;
+  if (connect(k, t)) {
+    sendHead(*k.c, t, "POST", "/api/v1/device-health", body.c_str());
+    bool chunked;
+    code = readHead(*k.c, chunked, 15000);
+    k.c->stop();
+  }
+  if (code != 200) logger::printf("[hub] health report: HTTP %d", code);
+}
+
 static void handleLine(const char* line, size_t len) {
   if (!len) return;
   static core::HubMsg m;  // only this task touches it
@@ -215,10 +236,16 @@ static bool runStream(const Target& t, int& httpCode) {
   size_t len = 0;
   bool overlong = false;
   uint32_t lastByte = millis();
+  uint32_t nextHealth = millis() + kFirstHealthMs;
   while (true) {
     Target now;
     if (!target(now) || !same(now, t) || WiFi.status() != WL_CONNECTED) break;  // settings changed
     sendDecisions(t);
+    if ((int32_t)(millis() - nextHealth) >= 0) {
+      nextHealth = millis() + kHealthEveryMs;
+      sendHealth(t);
+      lastByte = millis();  // the stream waited while we posted
+    }
     int avail = k.c->available();
     if (avail <= 0) {
       if (!k.c->connected() || millis() - lastByte > kIdleTimeoutMs) break;

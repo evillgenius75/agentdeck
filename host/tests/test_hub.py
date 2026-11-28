@@ -317,3 +317,14 @@ def test_add_and_revoke_hook_cli(tmp_path, monkeypatch, capsys):
     assert relay.main(["revoke-hook", "laptop"]) == 0
     assert relay.load_config()["hooks"] == {}
     assert oct(os.stat(tmp_path / "config.json").st_mode & 0o777) == "0o600"
+
+
+def test_device_health_report(server):
+    assert call(server, "GET", "/api/v1/device-health", server.hook)[0] == 404
+    h = {"version": "1.1.0", "uptime_s": 99, "free_heap": 140000, "nested": {"x": 1}, "rssi": -60}
+    assert call(server, "POST", "/api/v1/device-health", server.hook, h)[0] == 401   # only the device
+    assert call(server, "POST", "/api/v1/device-health", server.device, h)[0] == 200
+    code, body = call(server, "GET", "/api/v1/device-health", server.hook)
+    assert code == 200 and body["age_s"] == 0
+    assert body["health"] == {"version": "1.1.0", "uptime_s": 99, "free_heap": 140000, "rssi": -60}
+    assert call(server, "GET", "/api/v1/device-health")[0] == 401

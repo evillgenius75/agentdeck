@@ -474,3 +474,10 @@ def test_https_target_uses_tls(monkeypatch):
     with pytest.raises(OSError):
         hook.request({"url": "https://hub.example.ts.net", "token": "t"}, "GET", "/api/v1/health")
     assert seen["host"] == "hub.example.ts.net" and seen["port"] == 443 and seen["context"] is not None
+
+
+def test_project_override_for_tasks(monkeypatch):
+    monkeypatch.setenv("AGENTDECK_PROJECT", "sandbox")
+    assert hook.project_of({"cwd": "/home/me/agentdeck-sandbox"}) == "sandbox"
+    monkeypatch.delenv("AGENTDECK_PROJECT")
+    assert hook.project_of({"cwd": "/home/me/agentdeck-sandbox"}) == "agentdeck-sandbox"

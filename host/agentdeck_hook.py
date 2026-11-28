@@ -175,6 +175,10 @@ def run_parallel(fns, total_s):
 # --------------------------------------------------------------- helpers ----
 
 def project_of(event):
+    # v1.1 tasks: the relay names the card after the project, not the folder.
+    override = os.environ.get("AGENTDECK_PROJECT")
+    if override:
+        return override[:47]
     cwd = event.get("cwd") or ""
     return os.path.basename(cwd.rstrip("/\\")) or cwd or "unknown"
 

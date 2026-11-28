@@ -231,7 +231,7 @@ static bool readHead(Conn& k, bool& chunked, const char* (*onError)(int)) {
     line.toLowerCase();
     if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) chunked = true;
   }
-  if (code == 200) return true;
+  if (code >= 200 && code < 300) return true;  // 201 Created for a new task (v1.1)
   const char* msg = onError ? onError(code) : nullptr;
   if (!msg) msg = httpError(code);
   char buf[64];

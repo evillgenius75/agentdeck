@@ -11,6 +11,7 @@
 #include "../board/board.h"
 #include "../board/watchdog.h"
 #include "../core/api.h"
+#include "../net/hub_client.h"
 #include "../storage/sdcard.h"
 
 namespace api {
@@ -441,9 +442,7 @@ static void handleOtaGet(AsyncWebServerRequest* req) {
   sendOtaState(req, 200);
 }
 
-static void handleHealth(AsyncWebServerRequest* req) {
-  s_requests++;
-  JsonDocument d;
+void writeHealth(JsonDocument& d) {
   d["version"] = AGENTDECK_VERSION;
   d["api"] = "v1";
   d["uptime_s"] = millis() / 1000;
@@ -455,6 +454,8 @@ static void handleHealth(AsyncWebServerRequest* req) {
   d["boot_partition"] = ota::runningPartition();
   d["ota_pending_verify"] = ota::pendingVerify();
   if (ota::rolledBackFrom()[0]) d["ota_rolled_back_from"] = ota::rolledBackFrom();
+  hub::Status hs = hub::status();  // v1.1: relay hub stream
+  d["hub"] = hs == hub::Status::Connected ? "connected" : hs == hub::Status::Connecting ? "connecting" : "off";
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
   d["hostname"] = app::config().hostname;
@@ -466,6 +467,12 @@ static void handleHealth(AsyncWebServerRequest* req) {
   else d["time"] = nullptr;
   d["sessions"] = app::withStore([](core::SessionStore& s) { return (uint32_t)s.count(); });
   d["pending_approvals"] = app::withAll([](core::SessionStore&, core::ApprovalQueue& q) { return (uint32_t)q.pendingCount(); });
+}
+
+static void handleHealth(AsyncWebServerRequest* req) {
+  s_requests++;
+  JsonDocument d;
+  writeHealth(d);
   sendJson(req, 200, d);
 }
 

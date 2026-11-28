@@ -93,6 +93,7 @@ class Hub:
         self.devices = 0
         self.version = 0  # bumps on any approval change
         self.last_ts = {}  # session_id -> newest hook timestamp seen
+        self.health = None  # (time, dict): the device's latest health report
 
     # ---- housekeeping (call with the lock held) ----
     def _tick(self, now):
@@ -210,6 +211,24 @@ class Hub:
                 self.version += 1
                 self.cond.notify_all()
             return 200, a.public(now)
+
+    # ---- device health (v1.1: lets the soak test watch a travelling device) ----
+    def put_health(self, body):
+        if not isinstance(body, dict):
+            return 400, {"error": "malformed JSON"}
+        clean = {k: v for k, v in body.items()
+                 if isinstance(k, str) and len(k) <= 32 and (v is None or isinstance(v, (bool, int, float, str)))}
+        clean = {k: (v[:64] if isinstance(v, str) else v) for k, v in list(clean.items())[:40]}
+        with self.cond:
+            self.health = (self.clock(), clean)
+        return 200, {"ok": True}
+
+    def get_health(self):
+        with self.cond:
+            if self.health is None:
+                return 404, {"error": "no health report yet"}
+            t, h = self.health
+            return 200, {"age_s": int(self.clock() - t), "health": h}
 
     # ---- device ----
     def decide(self, aid, body):

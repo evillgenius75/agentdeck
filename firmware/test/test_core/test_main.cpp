@@ -580,6 +580,33 @@ static void test_deny_reason_window_ends_before_hook_gives_up() {
   TEST_ASSERT_EQUAL_UINT32(11000 + kReasonSlackMs, q.find("aaaa")->reasonUntilMs);
 }
 
+static void test_deny_reason_extends_while_typing() {
+  ApprovalQueue q;
+  q.create(areq("s1", "Bash", 60), "aaaa", 0);               // expires at 60000
+  q.decide("aaaa", false, 5000);                              // closes at 25000, limit 62000
+  TEST_ASSERT_EQUAL_UINT32(25000, q.find("aaaa")->reasonUntilMs);
+  TEST_ASSERT_EQUAL_UINT32(35000, q.extendReason("aaaa", 20000));   // typing
+  TEST_ASSERT_EQUAL_UINT32(35000, q.extendReason("aaaa", 10000));   // never shortens
+  TEST_ASSERT_EQUAL_UINT32(49000, q.extendReason("aaaa", 34000));
+  TEST_ASSERT_EQUAL_UINT32(62000, q.extendReason("aaaa", 48000));   // capped at the limit
+  TEST_ASSERT_EQUAL_UINT32(0, q.extendReason("aaaa", 62000));       // closed
+  TEST_ASSERT_EQUAL_UINT32(0, q.extendReason("nope", 1000));
+}
+
+static void test_hub_deny_reason_closes_before_hub_expiry() {
+  ApprovalQueue q;
+  Approval* a = q.create(areq("s1", "Bash", 60), "aaaa", 0);
+  a->hub = true;
+  q.decide("aaaa", false, 40000);                             // 20 s left, minus the 8 s margin
+  TEST_ASSERT_EQUAL_UINT32(40000 + 12000, q.find("aaaa")->reasonUntilMs);
+  TEST_ASSERT_EQUAL_UINT32(52000, q.extendReason("aaaa", 50000));
+  Approval* b = q.create(areq("s2", "Bash", 60), "bbbb", 0);
+  b->hub = true;
+  q.decide("bbbb", false, 55000);                             // too late for a reason: plain deny now
+  TEST_ASSERT_FALSE(q.find("bbbb")->reasonOpen);
+  TEST_ASSERT_TRUE(q.find("bbbb")->answered(55000));
+}
+
 static void test_allow_has_no_reason_window() {
   ApprovalQueue q;
   q.create(areq("s1"), "aaaa", 1000);
@@ -1107,6 +1134,8 @@ int main() {
   RUN_TEST(test_deny_reason_skip_and_timeout);
   RUN_TEST(test_deny_reason_window_ends_before_hook_gives_up);
   RUN_TEST(test_allow_has_no_reason_window);
+  RUN_TEST(test_deny_reason_extends_while_typing);
+  RUN_TEST(test_hub_deny_reason_closes_before_hub_expiry);
   RUN_TEST(test_deny_reason_truncated_utf8);
   RUN_TEST(test_approval_expiry_never_allows);
   RUN_TEST(test_approval_cancel_and_purge);

@@ -82,6 +82,7 @@ def test_task_runs_in_project_with_hub_hook(server):
     c = calls(server)[0]
     assert c["cwd"] == str(server.dir / "web")
     assert c["disable"] is None                              # the hook must run for tasks
+    assert c["project"] == "web"                             # card named after the project
     argv = c["argv"]
     assert argv[argv.index("--permission-mode") + 1] == "manual"
     assert argv[argv.index("--setting-sources") + 1] == "project,local"
@@ -89,6 +90,7 @@ def test_task_runs_in_project_with_hub_hook(server):
     assert argv[-2:] == ["--", "add a test for X"]
     assert not any("dangerously" in a or "bypassPermissions" in a for a in argv)
     hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]
+    assert "SessionEnd" not in hooks and "Stop" not in hooks   # the relay closes the card
     assert "PermissionRequest" in hooks and "agentdeck_hook.py" in hooks["PermissionRequest"][0]["hooks"][0]["command"]
     hook_cfg = json.load(open(c["agentdeck_config"]))
     target = hook_cfg["targets"][0]
@@ -159,3 +161,46 @@ def test_project_cli(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "site\t%s" % (tmp_path / "site")
     assert relay.main(["remove-project", "site"]) == 0
     assert relay.load_config()["projects"] == {}
+
+
+def last_hub_event(s, tid):
+    evs = [b for _, _, b in s.relay.hub.events if b["session_id"] == tid]
+    return evs[-1] if evs else None
+
+
+def wait_hub_stop(s, tid, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        e = last_hub_event(s, tid)
+        if e and e["event"] == "Stop":
+            return e
+        time.sleep(0.05)
+    raise AssertionError("no Stop for %s" % tid)
+
+
+def test_relay_closes_card_done_with_summary(server):
+    tid = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "x"})[1]["id"]
+    e = wait_hub_stop(server, tid)
+    assert e["message"] == "Added a test for X. All tests pass." and e["project"] == "web" and "error" not in e
+
+
+def test_relay_closes_card_stopped(server, monkeypatch):
+    monkeypatch.setenv("FAKE_TASK_MODE", "sleep")
+    tid = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "x"})[1]["id"]
+    time.sleep(0.3)
+    assert last_hub_event(server, tid) is None or last_hub_event(server, tid)["event"] != "Stop"  # still running
+    call(server, "DELETE", "/v1/tasks/%s" % tid, server.device)
+    assert wait_hub_stop(server, tid)["message"] == "Stopped from the device."
+
+
+def test_relay_closes_card_failed_as_error(server, monkeypatch):
+    monkeypatch.setenv("FAKE_TASK_MODE", "fail")
+    tid = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "x"})[1]["id"]
+    assert wait_hub_stop(server, tid)["error"] == "Task failed: something broke"
+
+
+def test_late_hook_event_after_finish_is_dropped(server):
+    tid = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "x"})[1]["id"]
+    wait_hub_stop(server, tid)
+    late = {"session_id": tid, "event": "PostToolUse", "tool": "Bash", "ts": int(time.time() * 1000) - 5000}
+    assert server.relay.hub.post_event(late)[1].get("stale") is True

@@ -23,6 +23,8 @@ stream for the device, so it works on any network.
   GET  /api/v1/sessions                      hook or device token
   GET  /api/v1/stream                        device token only (NDJSON)
   POST /api/v1/approvals/{id}/decision       device token only
+  POST /api/v1/device-health                 device token only (its /health, every 5 min)
+  GET  /api/v1/device-health                 hook or device token -> {"age_s", "health"}
   GET  /api/v1/health                        no auth
 The relay token is the device token. Hook tokens (one per machine) can post
 events and create/poll/cancel approvals, but never read the stream or decide.
@@ -57,6 +59,7 @@ import queue
 import re
 import secrets
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -321,7 +324,8 @@ class Relay:
         self.internal_hook_token = _new_token()
         self.tasks = agentdeck_tasks.Tasks(
             cfg, self.claude_path, lambda: dict(os.environ, **load_env_file()),
-            os.path.join(config_dir(), "task-hook.json"))
+            os.path.join(config_dir(), "task-hook.json"),
+            on_finish=lambda t: self.hub.post_event(agentdeck_tasks.finish_event(t, socket.gethostname())))
 
     def set_hub_url(self, url):
         self.tasks.write_hook_config(url, self.internal_hook_token)
@@ -468,6 +472,10 @@ def make_handler(relay):
                 if self.authorized(("hook", "device")):
                     self.send_json(*relay.hub.sessions())
                 return
+            if path == "/api/v1/device-health":
+                if self.authorized(("hook", "device")):
+                    self.send_json(*relay.hub.get_health())
+                return
             if path == "/api/v1/stream":
                 if self.authorized(("device",)):
                     self.hub_stream()
@@ -497,6 +505,13 @@ def make_handler(relay):
             self.send_json(*relay.hub.cancel_approval(aid))
 
         def hub_post(self, path):
+            if path == "/api/v1/device-health":
+                if not self.authorized(("device",)):
+                    return
+                body = self.read_json()
+                if body is not None:
+                    self.send_json(*relay.hub.put_health(body))
+                return
             if path.endswith("/decision"):
                 if not self.authorized(("device",)):
                     return
