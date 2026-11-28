@@ -19,6 +19,7 @@
 #include "../input/input.h"
 #include "../input/touch.h"
 #include "../net/hub_client.h"
+#include "../net/portal.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
 #include "../storage/chatlog.h"
@@ -27,6 +28,7 @@
 #include "chat.h"
 #include "port.h"
 #include "reason.h"
+#include "signin.h"
 #include "settings.h"
 #include "textentry.h"
 #include "wizard.h"
@@ -443,8 +445,17 @@ static void renderBar(uint32_t now) {
   lv_obj_set_style_text_color(s_barWifi, lv_color_hex(wc), 0);
   setText(s_barWifi, up ? LV_SYMBOL_WIFI : LV_SYMBOL_WIFI "!");
   hub::Status hs = hub::status();
+  bool behindPortal = portal::status() == core::NetStatus::Portal;  // v1.2
   lv_obj_set_style_text_color(s_barHub, lv_color_hex(hs == hub::Status::Connected ? theme::kGreen : theme::kAmber), 0);
-  setText(s_barHub, hs == hub::Status::Off ? "" : LV_SYMBOL_LOOP);
+  setText(s_barHub, behindPortal ? LV_SYMBOL_LOOP "!" : hs == hub::Status::Off ? "" : LV_SYMBOL_LOOP);
+  static uint32_t seenPortal = 0;
+  if (portal::portalEvents() != seenPortal) {
+    seenPortal = portal::portalEvents();
+    if (behindPortal && !signin::active()) {
+      toast(LV_SYMBOL_WIFI " This Wi-Fi needs a sign-in page: press W on Home");
+      audio::tone(880, 80, 50);
+    }
+  }
   if (uint32_t lost = hub::takeSendFailures()) {
     (void)lost;
     toast(LV_SYMBOL_WARNING " Couldn't send the decision: answer in the terminal");
@@ -726,6 +737,10 @@ static void homeKey(int k, uint32_t now) {
     case 'f':
       formatKey(now);
       break;
+    case 'w':  // v1.2: hotel / airport Wi-Fi sign-in
+      setView(View::Overlay);
+      signin::open([] { goHome(); });
+      break;
   }
   s_pending = true;
 }
@@ -971,6 +986,10 @@ static void handleInput(uint32_t now) {
     }
   }
 
+  if (signin::active()) {
+    signin::input(k, nav, now);
+    return;
+  }
   if (wizard::active()) {
     wizard::input(k, nav, now);
     return;
@@ -1069,6 +1088,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   wizard::build(scr);
   chat::build(scr);
   textentry::build(scr);
+  signin::build(scr);   // v1.2 Wi-Fi sign-in screen, under every prompt
   reason::build(scr);   // under both prompts
   buildOtaModal(scr);  // under the approval modal
   buildModal(scr);
@@ -1114,6 +1134,7 @@ void loop() {
   refreshOta(now);
   wizard::render(now);
   settings::render(now);
+  signin::render(now);
   chat::poll(now);
   autoWizard(now);
   renderModal(now);

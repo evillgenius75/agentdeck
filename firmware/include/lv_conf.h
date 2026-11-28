@@ -41,3 +41,6 @@
 #define LV_USE_SYSMON 1
 #define LV_USE_PERF_MONITOR 1
 #endif
+
+// v1.2: QR code for joining the T-Deck's sign-in pass-through network.
+#define LV_USE_QRCODE 1

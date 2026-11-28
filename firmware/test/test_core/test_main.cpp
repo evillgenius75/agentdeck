@@ -10,6 +10,7 @@
 #include "core/chatindex.h"
 #include "core/ota.h"
 #include "core/hub.h"
+#include "core/portal.h"
 #include <math.h>
 #include <vector>
 #include "core/config.h"
@@ -355,11 +356,18 @@ static void test_network_order_and_upsert() {
   TEST_ASSERT_EQUAL(1, order[0]);
   TEST_ASSERT_EQUAL(2, order[1]);
   TEST_ASSERT_EQUAL(0, order[2]);
-  // Update existing, then a 4th replaces the least recently successful ("a").
+  // Update existing; fill the list (v1.2: 5 slots), then one more replaces
+  // the least recently successful ("a").
   TEST_ASSERT_TRUE(upsertNetwork(c, "b", "new"));
   TEST_ASSERT_EQUAL_STRING("new", c.wifi[1].psk);
+  TEST_ASSERT_EQUAL(5u, kMaxNetworks);
   TEST_ASSERT_TRUE(upsertNetwork(c, "d", "4"));
-  TEST_ASSERT_EQUAL_STRING("d", c.wifi[0].ssid);
+  TEST_ASSERT_TRUE(upsertNetwork(c, "e", "5"));
+  TEST_ASSERT_EQUAL(5, c.wifiCount);
+  markNetworkSuccess(c, 3);
+  markNetworkSuccess(c, 4);
+  TEST_ASSERT_TRUE(upsertNetwork(c, "f", "6"));
+  TEST_ASSERT_EQUAL_STRING("f", c.wifi[0].ssid);
 }
 
 static void test_parse_clock() {
@@ -729,6 +737,30 @@ static void test_hub_cancelled_is_not_reported() {
   TEST_ASSERT_NULL(q.nextUnreported(2000));
   char body[64];
   TEST_ASSERT_EQUAL(0, formatHubDecision(*q.find("aaaa"), body, sizeof body));
+}
+
+
+// ---- v1.2 Wi-Fi sign-in pages -----------------------------------------------------
+static void test_probe_classification() {
+  TEST_ASSERT_EQUAL(NetStatus::Online, classifyProbe(204, 0));
+  TEST_ASSERT_EQUAL(NetStatus::Online, classifyProbe(200, 0));
+  TEST_ASSERT_EQUAL(NetStatus::Portal, classifyProbe(200, 512));      // a page instead of an empty 204
+  TEST_ASSERT_EQUAL(NetStatus::Portal, classifyProbe(302, 0));
+  TEST_ASSERT_EQUAL(NetStatus::Portal, classifyProbe(307, 120));
+  TEST_ASSERT_EQUAL(NetStatus::Portal, classifyProbe(511, 10));       // Network Authentication Required
+  TEST_ASSERT_EQUAL(NetStatus::NoInternet, classifyProbe(0, 0));      // DNS or connect failed
+  TEST_ASSERT_EQUAL(NetStatus::NoInternet, classifyProbe(503, 0));
+  TEST_ASSERT_EQUAL_STRING("no_internet", netStatusName(NetStatus::NoInternet));
+}
+
+static void test_wifi_qr_escaping() {
+  char buf[96];
+  TEST_ASSERT_TRUE(wifiQr("AgentDeck-1a2b", "12345678", buf, sizeof buf) > 0);
+  TEST_ASSERT_EQUAL_STRING("WIFI:T:WPA;S:AgentDeck-1a2b;P:12345678;;", buf);
+  wifiQr("a;b,c:d\\e\"f", "p;w", buf, sizeof buf);
+  TEST_ASSERT_EQUAL_STRING("WIFI:T:WPA;S:a\\;b\\,c\\:d\\\\e\\\"f;P:p\\;w;;", buf);
+  TEST_ASSERT_EQUAL(0, wifiQr("AgentDeck-1a2b", "12345678", buf, 20));  // doesn't fit
+  TEST_ASSERT_EQUAL_STRING("", buf);
 }
 
 static void test_approval_queue_fifo_and_decide() {
@@ -1124,6 +1156,8 @@ int main() {
   RUN_TEST(test_relay_config_round_trip);
   RUN_TEST(test_relay_config_validation);
   RUN_TEST(test_approval_queue_fifo_and_decide);
+  RUN_TEST(test_probe_classification);
+  RUN_TEST(test_wifi_qr_escaping);
   RUN_TEST(test_hub_parse_event_and_reset);
   RUN_TEST(test_hub_parse_approvals);
   RUN_TEST(test_hub_event_time_never_before_boot);

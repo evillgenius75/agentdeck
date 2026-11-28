@@ -5,7 +5,7 @@
 
 namespace core {
 
-constexpr size_t kMaxNetworks = 3;
+constexpr size_t kMaxNetworks = 5;  // v1.2: home, phone, hotel, airport, club
 constexpr size_t kSsidLen = 33;     // 32 + NUL
 constexpr size_t kPskLen = 64;      // 63 + NUL
 constexpr size_t kTokenLen = 25;    // 24 + NUL (FR-8.3)

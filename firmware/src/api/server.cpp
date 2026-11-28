@@ -12,6 +12,7 @@
 #include "../board/watchdog.h"
 #include "../core/api.h"
 #include "../net/hub_client.h"
+#include "../net/portal.h"
 #include "../storage/sdcard.h"
 
 namespace api {
@@ -456,6 +457,8 @@ void writeHealth(JsonDocument& d) {
   if (ota::rolledBackFrom()[0]) d["ota_rolled_back_from"] = ota::rolledBackFrom();
   hub::Status hs = hub::status();  // v1.1: relay hub stream
   d["hub"] = hs == hub::Status::Connected ? "connected" : hs == hub::Status::Connecting ? "connecting" : "off";
+  d["net"] = core::netStatusName(portal::status());  // v1.2: online / portal / no_internet
+  d["mac"] = WiFi.macAddress();
   d["rssi"] = WiFi.RSSI();
   d["ip"] = WiFi.localIP().toString();
   d["hostname"] = app::config().hostname;

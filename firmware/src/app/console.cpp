@@ -1,5 +1,7 @@
 #include "console.h"
 
+#include "../net/portal.h"
+
 #include <Arduino.h>
 #include <ArduinoJson.h>
 
@@ -90,6 +92,22 @@ static void handle(const String& raw) {
     } else {
       out["error"] = "kind must be waiting, approval, done or error";
     }
+  } else if (strcmp(cmd, "ap_test") == 0) {
+    // v1.2 diagnostics: {"cmd":"ap_test","napt":true,"open":false,"dns":true,"classic_ip":false}
+    portal::TestOpts o;
+    o.napt = in["napt"] | true;
+    o.open = in["open"] | false;
+    o.dns = in["dns"] | true;
+    o.classicIp = in["classic_ip"] | false;
+    o.ht20 = in["ht20"] | true;
+    o.legacy = in["legacy"] | false;
+    portal::apTest(o);
+    out["ok"] = true;
+  } else if (strcmp(cmd, "portal_test") == 0) {
+    // v1.2 test hook: pretend this Wi-Fi has a sign-in page (until the
+    // pass-through is closed or the device restarts).
+    portal::forceTestPortal();
+    out["ok"] = true;
   } else if (strcmp(cmd, "hang") == 0) {
     // Test hook (M6, NFR-6): stop the loop so the watchdog resets the device.
     // Serial only (physical access); not on the HTTP API.

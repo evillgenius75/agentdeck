@@ -11,6 +11,7 @@ The full specification is in [docs/PRD.md](docs/PRD.md).
 - **Alerts.** A different tone for waiting, approval, done and error, plus a flashing border. Quiet hours and a 1-hour mute are available.
 - **Chat** (`T`). Ask Claude a question; the reply streams onto the screen. Chats run read-only on your server.
 - **Any network** (v1.1). With the hub on your server, cards and approvals reach the device on any Wi-Fi or a phone hotspot, not just at home.
+- **Hotel and airport Wi-Fi** (v1.2). When a network needs a sign-in page, the device says so, and you sign in from your phone through the T-Deck so the network lets the T-Deck online.
 - **Tasks** (v1.1). `/task` in chat starts Claude Code on your server in a project you've allowed; it shows as a card and asks the device before changing anything.
 - **Voice.** Press Enter on an empty line (or the mic button) and speak. The audio is transcribed on your server, and the text is placed in the input line for you to check before sending.
 - **History.** The last 50 conversations are saved on the SD card; `/history` (or the list button) reopens one.
@@ -112,6 +113,18 @@ The relay also acts as a hub: hooks send cards and approvals to it, and the devi
 
 The relay token is the device's token: only it can receive the stream and answer approvals. Hook tokens can send cards and ask for approvals, but never answer them. If no device is connected, an approval goes straight to the terminal prompt.
 
+## Hotel and airport Wi-Fi (v1.2)
+
+Hotels, airlines, airline clubs and coffee shops often show a sign-in page before the internet works. The T-Deck has no browser, and those networks let each device online separately, so signing in on your phone doesn't help the T-Deck. Instead:
+
+1. Join the network on the T-Deck as usual (**S → Wi-Fi networks**; leave the password empty for an open network). Up to 5 networks are remembered.
+2. If the hub can't be reached, the device checks the connection. When a sign-in page is in the way, it beeps and says **"This Wi-Fi needs a sign-in page: press W"**; the hub icon shows "!".
+3. Press **W** on Home, then **Enter**. The T-Deck starts its own small Wi-Fi network (`AgentDeck-xxxx`, a new 8-digit password each time) and shows a QR code.
+4. Scan the QR code with your phone's camera to join it. **Use an Android phone or a laptop for now:** iPhones join the T-Deck's network but don't get an address from it (a known v1.2 limitation, still being investigated). The hotel's sign-in page opens on the phone; sign in there. Your phone's traffic goes out through the T-Deck, so the hotel lets the T-Deck online.
+5. The T-Deck notices the internet works, shows **Signed in**, and turns its own network off after 5 seconds. The hub reconnects by itself.
+
+The T-Deck's network stays on for at most 10 minutes; Backspace turns it off. Some networks (paid per device, or ones that block this) won't work; use your phone's hotspot there. Some hotels let you register a device by MAC address instead ("connect a streaming device"): the T-Deck's MAC is in **S → Device info** and on the sign-in screen.
+
 ## Tasks from the device (v1.1)
 
 Allow the folders tasks may work in, on the server:
@@ -132,6 +145,7 @@ Then, in chat on the device, type `/task`, pick the project, and type or say wha
 | Home | `T` | Chat |
 | Home | `D` / `C` | Dismiss the selected done session / clear all done |
 | Home | `M` | Mute alerts for 1 hour (again to unmute) |
+| Home | `W` | Wi-Fi sign-in page helper (v1.2) |
 | Home | `F` twice within 5 s | Format the SD card (only offered when it can't be read) |
 | Approval | `Y`, or hold Allow 1 s | Allow |
 | Approval | `N`, or tap Deny | Deny |
@@ -218,6 +232,7 @@ The device makes outbound connections only for:
 
 - **NTP** (`pool.ntp.org`, `time.google.com`) for the clock.
 - **mDNS** on the local network, to advertise `agentdeck.local`.
+- **A connectivity check** (`http://connectivitycheck.gstatic.com/generate_204`), only when the hub can't be reached, to tell a sign-in page from no internet. It sends nothing about you.
 - **HTTPS to your own chat relay**, only when one is configured, checked against built-in root certificates. Chat messages, voice recordings, the hub stream, decisions and task requests go there and nowhere else.
 
 There is no telemetry. Everything else is inbound: the hook and tools call the device on your LAN. The device API is plain HTTP, so keep it on a trusted network.
@@ -226,6 +241,8 @@ There is no telemetry. Everything else is inbound: the hook and tools call the d
 
 - **Wizard can't connect.** Check the password, and that the network is 2.4 GHz (the T-Deck has no 5 GHz Wi-Fi).
 - **Device not found at `agentdeck.local`.** Some networks block mDNS. Use the IP address shown on the idle screen and in **S → Device info**, and rerun `host/install.py` with it.
+- **iPhone shows a 169.254.x.x address on AgentDeck-xxxx.** Known v1.2 limitation: iPhones don't get an address from the T-Deck's network. Use an Android phone or a laptop to sign in, or your phone's hotspot. For diagnostics, the serial command `{"cmd":"ap_test","open":true,"napt":false,"dns":false,"classic_ip":true}` starts a stripped-down test network.
+- **"This Wi-Fi needs a sign-in page".** Press W and follow the steps above. If the phone doesn't open the page by itself, open any `http://` site in its browser while joined to the T-Deck's network.
 - **Cards don't arrive away from home.** Check the hub icon in the status bar, `curl https://<your-funnel-url>/api/v1/health` (it shows `"devices": 1` while the device is connected), and that `install.py --hub` was run on that computer.
 - **Hook does nothing.** Check `~/.agentdeck/hook.log` on that computer, and that `curl http://agentdeck.local:8080/api/v1/health` answers. Rerun `host/install.py` if the token changed.
 - **Factory reset** (**S → Factory reset**, confirm with Y) erases Wi-Fi, settings, the relay setting and the pairing token. Afterwards, rerun `host/install.py` on each computer and set the chat server again.

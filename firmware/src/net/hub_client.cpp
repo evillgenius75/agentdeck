@@ -13,6 +13,7 @@
 #include "../core/chunked.h"
 #include "../core/hub.h"
 #include "../storage/logger.h"
+#include "portal.h"
 #include "relay_certs.h"
 
 namespace hub {
@@ -224,6 +225,7 @@ static bool runStream(const Target& t, int& httpCode) {
     return false;
   }
   s_status = Status::Connected;
+  portal::hubConnected();
   logger::printf("[hub] connected to %s in %lu ms", t.host.c_str(), (unsigned long)(millis() - t0));
   core::ChunkedDecoder dechunk;
   static char* line = nullptr;  // PSRAM, kept for the life of the task
@@ -299,6 +301,7 @@ static void task(void*) {
       logger::printf("[hub] stream ended; reconnecting");
     } else {
       logger::printf("[hub] connect failed (HTTP %d); retry in %lu s", code, (unsigned long)(backoff / 1000));
+      if (code == 0 || code >= 300) portal::hubFailed();  // maybe a sign-in page in the way (v1.2)
       if (code == 401) backoff = kMaxBackoffMs;  // wrong token: don't hammer the rate limiter
     }
     vTaskDelay(pdMS_TO_TICKS(backoff));

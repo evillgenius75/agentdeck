@@ -1,5 +1,7 @@
 #include "settings.h"
 
+#include <WiFi.h>
+
 #include <Arduino.h>
 #include <esp_random.h>
 #include <time.h>
@@ -313,10 +315,10 @@ static void renderInfo() {
   String wifi = up ? wifi_manager::ssid() + " (" + wifi_manager::rssi() + " dBm)"
                    : String(wifi_manager::stateName(wifi_manager::state()));
   snprintf(buf, sizeof(buf),
-           "Version  %s\nURL  http://%s.local:%u\nIP  %s\nToken  %s\nWi-Fi  %s\nSD  %s   Config  %s\nFree heap  %u KB   "
-           "PSRAM  %u KB\nUptime  %lu min",
+           "Version  %s\nURL  http://%s.local:%u\nIP  %s\nToken  %s\nWi-Fi  %s\nMAC  %s\nSD  %s   Config  %s\nFree heap  %u KB   "
+           "PSRAM  %u KB\nUptime  %lu min\n\nHotel Wi-Fi with a sign-in page: W on Home.",
            AGENTDECK_VERSION, c.hostname, (unsigned)api::kPort, up ? wifi_manager::ip().c_str() : "-", c.token,
-           wifi.c_str(), sdcard::statusText(sdcard::status()), s_cfgSource, (unsigned)(ESP.getFreeHeap() / 1024),
+           wifi.c_str(), WiFi.macAddress().c_str(), sdcard::statusText(sdcard::status()), s_cfgSource, (unsigned)(ESP.getFreeHeap() / 1024),
            (unsigned)(ESP.getFreePsram() / 1024), (unsigned long)(millis() / 60000));
   setText(s_infoBody, buf);
 }

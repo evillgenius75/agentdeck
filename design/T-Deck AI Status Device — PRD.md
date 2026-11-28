@@ -140,6 +140,8 @@ Requirement IDs (FR-x.y) are referenced by the milestones and tests below. "Must
 - FR-1.3 Must advertise `agentdeck.local` over mDNS with an `_agentdeck._tcp` service on port 8080.
 - FR-1.4 Must sync the clock over NTP and use the time zone from config.
 - FR-1.5 Must show Wi-Fi state and signal strength in the status bar.
+- FR-1.6 Sign-in pages (added in v1.2): when the hub can't be reached, the device probes `http://connectivitycheck.gstatic.com/generate_204` (at most once a minute) and tells an open internet, a captive portal and no internet apart. On a portal it beeps, shows "This Wi-Fi needs a sign-in page: press W" and marks the hub icon. Up to 5 networks are saved.
+- FR-1.7 Sign-in pass-through (added in v1.2): W then Enter starts a WPA2 soft-AP (`AgentDeck-xxxx`, a new random 8-digit password each time, at most 2 clients, 10 minutes at most) that forwards (NAT) to the joined network and hands out its DNS, with a QR code to join. A phone joining it sees the portal and signs the T-Deck in. The device re-probes every 5 s and turns the AP off 5 s after the internet answers. Device info shows the MAC address for hotels that register devices by MAC. Known limitation in 1.2.4: iPhones associate but don't complete DHCP on the soft-AP (Android works); a 20 MHz channel helped only for the first AP after boot without NAT.
 
 ### FR-2 HTTP API (port 8080, JSON, API version v1)
 
@@ -297,7 +299,7 @@ One small host-side program, `agentdeck-hook`, connects Claude Code to the devic
 | NFR-6 | Recovery | A hardware watchdog reboots a hung device within 10 s; it boots back to a usable state. | Forced hang test |
 | NFR-7 | Security | Mutating endpoints need the bearer token; it is compared in constant time; failed attempts are rate-limited to 5 per minute per IP. | API tests |
 | NFR-8 | Security | The device never stores or shows full tool input beyond the 1 KB truncated, masked detail. | Code review + test |
-| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10), including voice recordings for transcription (FR-10.6), which the relay does not store, and the hub stream, decisions and task requests (FR-11, FR-12). No telemetry. | Packet capture |
+| NFR-9 | Privacy | No outbound traffic except NTP, mDNS and, when chat is configured, HTTPS to the user's own chat relay (FR-10), including voice recordings for transcription (FR-10.6), which the relay does not store, and the hub stream, decisions and task requests (FR-11, FR-12); plus, only when the hub can't be reached, a connectivity probe to `connectivitycheck.gstatic.com` that carries nothing about the user (FR-1.6). No telemetry. | Packet capture |
 | NFR-10 | Power | On battery with screen timeout 60 s: at least 8 h of normal use. Screen dims to 30% after 30 s idle. | Battery run-down test |
 | NFR-11 | Code quality | Firmware builds with no warnings at `-Wall`; core logic (session store, API parsing, config) is free of Arduino and hardware calls so it runs in native unit tests. | CI build |
 
@@ -376,6 +378,6 @@ Build in seven milestones, in order. Each one ends with firmware flashed to the 
 ### Roadmap after v1
 
 - **v1.1 (done)** Deny with a reason (FR-6.5), relay hub so cards and approvals work on any network (FR-11), tasks started from the device (FR-12).
-- **v1.2 Wi-Fi sign-in pages** Detect captive portals (hotels, airports, airline clubs, coffee shops) and say so on the device; sign in from a phone through a short-lived AgentDeck Wi-Fi network that the T-Deck forwards (NAT), so the portal authorises the T-Deck itself; show the MAC address for hotels that register devices by MAC.
+- **v1.2 (built) Wi-Fi sign-in pages** Detect captive portals (hotels, airports, airline clubs, coffee shops) and say so on the device; sign in from a phone through a short-lived AgentDeck Wi-Fi network that the T-Deck forwards (NAT), so the portal authorises the T-Deck itself; show the MAC address for hotels that register devices by MAC.
 - **v1.3 LoRa fallback** A gateway board on the server relays compact card states, approval summaries and allow/deny over LoRa (encrypted and authenticated, replay-protected) when the T-Deck has no internet.
 - **Later** Mirror mode for the Pi Zero OLED display; per-project mute; support for other agents and CI jobs through the generic events API; "always allow this tool for this session" with an on-device confirmation.

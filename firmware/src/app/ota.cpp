@@ -1,5 +1,7 @@
 #include "ota.h"
 
+#include "../net/portal.h"
+
 #include <Arduino.h>
 #include <MD5Builder.h>
 #include <Preferences.h>
@@ -68,6 +70,10 @@ void begin() {
 }
 
 bool uploadStart(size_t total, const char* version, const char* md5hex, char* err, size_t errLen) {
+  if (portal::sessionActive() || portal::starting()) {  // v1.2: don't switch Wi-Fi mode mid-upload
+    snprintf(err, errLen, "Wi-Fi sign-in in progress on the device; try again after it.");
+    return false;
+  }
   Lock l;
   if (!md5hex || strlen(md5hex) != 32) {
     snprintf(err, errLen, "X-Firmware-MD5 header required");
