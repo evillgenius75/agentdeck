@@ -101,8 +101,28 @@ class Tasks:
 
     # ---- config ----
     def projects(self):
+        """Allowed projects: name -> folder. Named ones from "projects", plus
+        every folder directly inside a "project_roots" folder (a project
+        area, e.g. ~/code), named after the folder; a named one wins on a
+        clash. Hidden folders and names that aren't plain are skipped."""
+        out = {}
+        roots = self.cfg.get("project_roots")
+        for root in roots if isinstance(roots, list) else []:
+            if not isinstance(root, str):
+                continue
+            root = os.path.realpath(os.path.expanduser(root))
+            try:
+                names = sorted(os.listdir(root))
+            except OSError:
+                continue
+            for name in names:
+                path = os.path.join(root, name)
+                if not name.startswith(".") and NAME_RE.match(name) and os.path.isdir(path):
+                    out.setdefault(name, path)
         p = self.cfg.get("projects")
-        return p if isinstance(p, dict) else {}
+        if isinstance(p, dict):
+            out.update(p)
+        return out
 
     def project_dir(self, name):
         if not isinstance(name, str) or not NAME_RE.match(name):

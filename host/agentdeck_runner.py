@@ -10,6 +10,7 @@ permissions; every change asks the device first through the hub).
 
   agentdeck_runner.py install --hub URL [--name NAME]   config + systemd user unit
   agentdeck_runner.py add-project NAME PATH | list-projects | remove-project NAME
+  agentdeck_runner.py add-area PATH | remove-area PATH  every folder inside PATH is a project
   agentdeck_runner.py serve                             run (systemd runs this)
   agentdeck_runner.py status                            config summary (no token)
 
@@ -38,6 +39,7 @@ import agentdeck_tasks  # noqa: E402
 VERSION = "0.1.0"
 STREAM_IDLE_S = 45          # the hub pings every 15 s
 MAX_BACKOFF_S = 30
+PROJECTS_RECHECK_S = 60
 UNIT = "agentdeck-runner.service"
 INSTALL_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "agentdeck-runner")
 
@@ -130,9 +132,20 @@ class Runner:
 
     def hello(self):
         running = [t.id for t in self.tasks.tasks.values() if t.state == "running"]
+        self.sent_projects = sorted(self.tasks.projects())
+        self.last_check = time.monotonic()
         status, _ = self.hub.request("POST", "/api/v1/runner/hello", {
-            "projects": sorted(self.tasks.projects()), "running": running, "version": VERSION})
+            "projects": self.sent_projects, "running": running, "version": VERSION})
         return status
+
+    def recheck_projects(self):
+        """A folder added to a project area shows up without a restart."""
+        if time.monotonic() - getattr(self, "last_check", 0) < PROJECTS_RECHECK_S:
+            return
+        self.last_check = time.monotonic()
+        if sorted(self.tasks.projects()) != getattr(self, "sent_projects", None):
+            log("projects changed; telling the hub")
+            self.hello()
 
     def handle(self, msg):
         kind = msg.get("type")
@@ -168,6 +181,7 @@ class Runner:
                     continue
                 if isinstance(msg, dict):
                     self.handle(msg)
+                self.recheck_projects()   # runs at least every ping (15 s)
         finally:
             resp.close()
         return True
@@ -275,12 +289,39 @@ def main(argv=None):
         restart_if_installed()
         print("tasks from the T-Deck may now run in %s as %r" % (path, argv[1]))
         return 0
+    if cmd in ("add-area", "remove-area"):
+        if len(argv) != 2:
+            print("usage: agentdeck_runner.py %s PATH" % cmd)
+            return 2
+        path = os.path.realpath(os.path.expanduser(argv[1]))
+        cfg = load_config()
+        roots = [r for r in cfg.get("project_roots", []) if isinstance(r, str)]
+        if cmd == "add-area":
+            if not os.path.isdir(path):
+                print("not a folder: %s" % path)
+                return 1
+            if path not in roots:
+                roots.append(path)
+        else:
+            if path not in roots:
+                print("not a project area: %s" % path)
+                return 1
+            roots.remove(path)
+        cfg["project_roots"] = roots
+        save_config(cfg)
+        restart_if_installed()
+        if cmd == "add-area":
+            print("every folder in %s is now a project for tasks from the T-Deck" % path)
+        return 0
     if cmd in ("list-projects", "remove-project"):
         cfg = load_config()
         projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
         if cmd == "list-projects":
-            for name in sorted(projects):
-                print("%s\t%s" % (name, projects[name]))
+            everything = agentdeck_tasks.Tasks(cfg, lambda: "", dict, os.devnull).projects()
+            for name in sorted(everything):
+                print("%s\t%s%s" % (name, everything[name], "" if name in projects else "   (area)"))
+            for r in cfg.get("project_roots", []):
+                print("area: %s" % r)
             return 0
         if len(argv) != 2 or projects.pop(argv[1], None) is None:
             print("no project named %r" % (argv[1] if len(argv) > 1 else ""))

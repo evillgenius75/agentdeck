@@ -267,3 +267,55 @@ def test_hello_cleans_projects():
     reg.hello("laptop", {"projects": ["ok", "../bad", 5, "ok"], "running": []})
     assert reg.remote["laptop"]["projects"] == ["ok"]
     assert reg.hello("laptop", {"projects": "web"})[0] == 400
+
+
+# ---- project areas -----------------------------------------------------------------
+
+def test_project_area_lists_subfolders(tmp_path):
+    import agentdeck_tasks
+    area = tmp_path / "code"
+    for d in ("site", "esp32-muse", ".hidden", "bad name"):
+        (area / d).mkdir(parents=True)
+    (area / "README.md").write_text("x")
+    (tmp_path / "named").mkdir()
+    t = agentdeck_tasks.Tasks({"project_roots": [str(area)], "projects": {"site": str(tmp_path / "named")}},
+                              lambda: "claude", dict, os.devnull)
+    p = t.projects()
+    assert sorted(p) == ["esp32-muse", "site"]               # no hidden, no odd names, no files
+    assert p["site"] == str(tmp_path / "named")              # a named project wins
+    assert t.project_dir("esp32-muse") == str(area / "esp32-muse")
+    assert t.project_dir("..") is None and t.project_dir("README.md") is None
+
+
+def test_new_folder_in_area_reaches_the_hub(env, monkeypatch):
+    area = env.dir / "code"
+    (area / "one").mkdir(parents=True)
+    monkeypatch.setattr(runner_mod, "PROJECTS_RECHECK_S", 0)
+    cfg = {"hub": env.url, "token": RTOK, "name": "laptop", "projects": {}, "project_roots": [str(area)]}
+    env.runner = runner_mod.Runner(cfg, claude=FAKE, stop=lambda: env.stop)
+    threading.Thread(target=env.runner.serve, daemon=True).start()
+
+    def projects():
+        rs = call(env, "GET", "/v1/runners", env.device)[1]["runners"]
+        return next((r["projects"] for r in rs if r["name"] == "laptop"), None)
+
+    end = time.time() + 5
+    while projects() != ["one"] and time.time() < end:
+        time.sleep(0.05)
+    assert projects() == ["one"]
+    (area / "two").mkdir()
+    end = time.time() + 25                                    # next ping triggers the recheck
+    while projects() != ["one", "two"] and time.time() < end:
+        time.sleep(0.2)
+    assert projects() == ["one", "two"]
+
+
+def test_area_cli(env, capsys):
+    (env.dir / "code" / "proj").mkdir(parents=True)
+    assert runner_mod.main(["add-area", str(env.dir / "code")]) == 0
+    capsys.readouterr()
+    assert runner_mod.main(["list-projects"]) == 0
+    out = capsys.readouterr().out
+    assert "proj\t%s   (area)" % (env.dir / "code" / "proj") in out and "area: %s" % (env.dir / "code") in out
+    assert runner_mod.main(["remove-area", str(env.dir / "code")]) == 0
+    assert runner_mod.main(["add-area", str(env.dir / "missing")]) == 1
