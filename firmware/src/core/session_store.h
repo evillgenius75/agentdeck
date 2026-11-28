@@ -16,6 +16,10 @@ class SessionStore {
   // DELETE /sessions/{id}. Immediate removal.
   bool remove(const char* id);
 
+  // v1.1: the hub stream (re)connected and will replay its sessions; drop
+  // the ones it delivered before. LAN sessions are kept. Returns the count.
+  size_t removeHub();
+
   // Remove done sessions (D / C shortcuts).
   bool dismissIfDone(const char* id);
   size_t clearDone();

@@ -7,7 +7,12 @@
 
 namespace relay {
 
-enum class EventKind : uint8_t { Start, Text, Tool, Done, Error, Transcript };
+enum class EventKind : uint8_t {
+  Start, Text, Tool, Done, Error, Transcript,
+  Projects,     // v1.1: text = project names, one per line ("" = none)
+  TaskStarted,  // v1.1: text = "<task id>\t<project>"
+  TaskStopped,  // v1.1: text = project
+};
 
 struct Event {
   EventKind kind;
@@ -27,6 +32,13 @@ bool send(const char* message);
 // core/adpcm.h) for transcription. The buffer must stay valid until a
 // Transcript or Error event arrives. Returns false if busy or not configured.
 bool transcribe(const uint8_t* adpcm, size_t bytes);
+// v1.1 tasks (M9): list the server's allowed projects, start Claude Code on
+// a task there (its approvals come to the device like any session), or stop
+// one. Results arrive as Projects / TaskStarted / TaskStopped or Error events.
+bool listProjects();
+bool startTask(const char* project, const char* prompt);
+bool stopTask(const char* taskId);
+
 // Abort the reply in progress (the relay kills its claude process).
 void cancel();
 // Forget the conversation id: the next message starts a new conversation.

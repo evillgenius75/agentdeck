@@ -13,6 +13,7 @@
 #include "input/input.h"
 #include "input/touch.h"
 #include "audio/mic.h"
+#include "net/hub_client.h"
 #include "net/relay_client.h"
 #include "net/wifi_manager.h"
 #include "storage/config_store.h"
@@ -60,6 +61,7 @@ void setup() {
 
   wifi_manager::begin();
   relay::begin();
+  hub::begin();  // v1.1: cards and approvals via the relay on any network
   api::begin();
   logger::printf("[boot] ready in %lu ms, heap %u, last reset: %s\n", millis() - t0, (unsigned)ESP.getFreeHeap(),
                  watchdog::resetReason());

@@ -87,6 +87,18 @@ const Session* SessionStore::find(const char* id) const {
   return const_cast<SessionStore*>(this)->findMut(id);
 }
 
+size_t SessionStore::removeHub() {
+  size_t n = 0;
+  for (auto& s : slots_) {
+    if (s.used && s.hub) {
+      s.used = false;
+      n++;
+    }
+  }
+  if (n) version_++;
+  return n;
+}
+
 size_t SessionStore::count() const {
   size_t n = 0;
   for (auto& s : slots_) n += s.used;
@@ -137,6 +149,7 @@ ApplyResult SessionStore::apply(const Event& ev, uint32_t nowMs) {
     copyStr(s->project, sizeof(s->project), ev.project && *ev.project ? ev.project : ev.sessionId);
     s->state = State::Idle;
     s->startedMs = s->stateSinceMs = s->runStartMs = nowMs;
+    s->hub = ev.fromHub;
   }
 
   if (ev.project && *ev.project) copyStr(s->project, sizeof(s->project), ev.project);

@@ -23,6 +23,8 @@ struct EventRequest {
 // POST /api/v1/events
 // {"session_id","project","event","tool"?,"message"?,"host"?,"error"?}
 ParseStatus parseEvent(const char* body, size_t len, EventRequest& out);
+// Same rules, for an event object inside another document (v1.1 hub stream).
+ParseStatus parseEventObject(JsonObjectConst o, Event& ev);
 
 // Legacy Pi Zero POST /status {"state","text","source"}.
 // Source defaults to "default"; the session id is "legacy:<source>".
@@ -35,6 +37,7 @@ struct ApprovalBody {
   ApprovalRequest req{};
 };
 ParseStatus parseApproval(const char* body, size_t len, ApprovalBody& out);
+ParseStatus parseApprovalObject(JsonObjectConst o, ApprovalRequest& req);
 
 // GET /api/v1/approvals/{id}: {"id","decision","remaining_s"}
 void writeApproval(const Approval& a, uint32_t nowMs, JsonObject out);

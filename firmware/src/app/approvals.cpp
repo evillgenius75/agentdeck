@@ -44,6 +44,37 @@ CreateResult create(const core::ApprovalRequest& r, char* outId, size_t idCap) {
   return CreateResult::Ok;
 }
 
+bool createFromHub(const core::ApprovalRequest& r, const char* hubId) {
+  char id[core::kApprovalIdLen];
+  snprintf(id, sizeof(id), "%08lx", (unsigned long)esp_random());
+  bool ok = app::withAll([&](core::SessionStore& s, core::ApprovalQueue& q) {
+    if (q.findHub(hubId)) return false;  // re-announced after a reconnect
+    uint32_t now = app::nowMs();
+    core::Approval* a = q.create(r, id, now);
+    if (!a) return false;
+    a->hub = true;
+    snprintf(a->hubId, sizeof(a->hubId), "%s", hubId);
+    sessionEvent(s, *a, core::EventType::ApprovalCreated, now);
+    return true;
+  });
+  if (ok) app::notify(app::Change::Approvals);
+  return ok;
+}
+
+bool closeFromHub(const char* hubId) {
+  bool ok = app::withAll([&](core::SessionStore& s, core::ApprovalQueue& q) {
+    core::Approval* a = q.findHub(hubId);
+    if (!a || a->decision != core::Decision::Pending) return false;
+    uint32_t now = app::nowMs();
+    q.cancel(a->id, now);
+    a->reported = true;  // nothing to send back
+    resolveSession(s, q, *a, now);
+    return true;
+  });
+  if (ok) app::notify(app::Change::Approvals);
+  return ok;
+}
+
 bool cancel(const char* id) {
   bool ok = app::withAll([&](core::SessionStore& s, core::ApprovalQueue& q) {
     uint32_t now = app::nowMs();
@@ -69,8 +100,14 @@ bool decide(const char* id, bool allow, core::DecidedVia via) {
   return ok;
 }
 
+bool setReason(const char* id, const char* text) {
+  bool ok = app::withAll([&](core::SessionStore&, core::ApprovalQueue& q) { return q.setReason(id, text, app::nowMs()); });
+  if (ok) app::notify(app::Change::Approvals);
+  return ok;
+}
+
 struct LogEntry {
-  char line[512];
+  char line[768];  // summary (160) + reason (200) + the rest
 };
 
 static void appendLog(const LogEntry* entries, size_t n) {
@@ -101,6 +138,7 @@ void tick() {
       d["decision"] = core::decisionName(a.decision);
       d["waited_s"] = (a.decidedMs - a.createdMs) / 1000;
       if (const char* v = core::viaName((core::DecidedVia)a.via)) d["via"] = v;
+      if (a.message[0]) d["message"] = a.message;
       serializeJson(d, pending[n].line, sizeof(pending[n].line));
       a.logged = true;
       n++;

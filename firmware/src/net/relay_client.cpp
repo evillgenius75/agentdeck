@@ -18,9 +18,11 @@ static constexpr uint32_t kIdleTimeoutMs = 90000;    // no bytes at all for this
 static constexpr uint32_t kTotalTimeoutMs = 200000;  // relay caps a reply at 180 s
 static constexpr size_t kMaxLine = 4096;
 
+enum class Op : uint8_t { Chat, Transcribe, Projects, StartTask, StopTask };
+
 struct Request {
-  bool transcribe;
-  char* text;          // chat message (heap), or null
+  Op op;
+  char* text;          // chat message / task JSON body / task id (heap), or null
   const uint8_t* audio;  // transcribe: ADPCM bytes, owned by the caller
   size_t bytes;
 };
@@ -199,10 +201,11 @@ static bool openConn(Conn& k, const char* what) {
 }
 
 // Request line + common headers (ends with "Content-Length: N\r\n\r\n").
-static String requestHead(const Conn& k, const char* path, const char* type, const char* accept, size_t len) {
+static String requestHead(const Conn& k, const char* path, const char* type, const char* accept, size_t len,
+                          const char* method = "POST") {
   String req;
   req.reserve(320);
-  req += "POST " + k.u.prefix + path + " HTTP/1.1\r\nHost: " + k.u.host + "\r\nAuthorization: Bearer ";
+  req += String(method) + " " + k.u.prefix + path + " HTTP/1.1\r\nHost: " + k.u.host + "\r\nAuthorization: Bearer ";
   req += app::config().relayToken;
   req += "\r\nContent-Type: ";
   req += type;
@@ -362,13 +365,78 @@ static void runTranscribe(const uint8_t* audio, size_t bytes) {
   push(EventKind::Transcript, d["text"]);
 }
 
+// ---- v1.1 tasks (M9) ----------------------------------------------------------
+
+static const char* taskError(int code) {
+  switch (code) {
+    case 404: return "That project isn't on the server's list (agentdeck_relay.py add-project).";
+    case 409: return "Two tasks are already running on the server; stop one first.";
+    case 413: return "That task description is too long.";
+    default: return nullptr;
+  }
+}
+
+static void runTaskOp(Op op, const char* arg) {
+  Conn k;
+  if (!openConn(k, "task")) return;
+  Client* c = k.c;
+  String path = op == Op::Projects ? "/v1/projects" : op == Op::StartTask ? "/v1/tasks" : String("/v1/tasks/") + arg;
+  const char* method = op == Op::Projects ? "GET" : op == Op::StartTask ? "POST" : "DELETE";
+  size_t len = op == Op::StartTask ? strlen(arg) : 0;
+  String req = requestHead(k, path.c_str(), "application/json", "application/json", len, method);
+  if (op == Op::StartTask) req += arg;
+  c->write((const uint8_t*)req.c_str(), req.length());
+  bool chunked = false;
+  if (!readHead(k, chunked, taskError)) {
+    c->stop();
+    return;
+  }
+  String body;
+  core::ChunkedDecoder dechunk;
+  while (body.length() < 4096) {
+    int ch = readByte(*c, k.t0, k.lastByte);
+    if (ch < 0) break;
+    if (chunked) {
+      ch = dechunk.feed((uint8_t)ch);
+      if (dechunk.error() || dechunk.done()) break;
+      if (ch < 0) continue;
+    }
+    body += (char)ch;
+  }
+  c->stop();
+  JsonDocument d;
+  if (deserializeJson(d, body) != DeserializationError::Ok) {
+    push(EventKind::Error, "Couldn't read the server's answer.");
+    return;
+  }
+  if (op == Op::Projects) {
+    String names;
+    for (JsonVariantConst v : d["projects"].as<JsonArrayConst>()) {
+      const char* n = v | "";
+      if (!*n) continue;
+      if (names.length()) names += '\n';
+      names += n;
+    }
+    push(EventKind::Projects, names.c_str());
+  } else if (op == Op::StartTask) {
+    String t = String((const char*)(d["id"] | "")) + "\t" + (const char*)(d["project"] | "");
+    logger::printf("[task] started %s", t.c_str());
+    push(EventKind::TaskStarted, t.c_str());
+  } else {
+    push(EventKind::TaskStopped, d["project"] | "");
+  }
+}
+
 static void task(void*) {
   for (;;) {
     Request* r = nullptr;
     if (xQueueReceive(s_requests, &r, portMAX_DELAY) != pdTRUE || !r) continue;
     s_cancel = false;
-    if (r->transcribe) runTranscribe(r->audio, r->bytes);
-    else runRequest(r->text);
+    switch (r->op) {
+      case Op::Transcribe: runTranscribe(r->audio, r->bytes); break;
+      case Op::Chat: runRequest(r->text); break;
+      default: runTaskOp(r->op, r->text ? r->text : ""); break;
+    }
     if (r->text) free(r->text);
     delete r;
     s_busy = false;
@@ -402,12 +470,38 @@ bool send(const char* message) {
   if (s_busy || !configured() || !message || !*message) return false;
   char* m = dupStr(message, strlen(message));
   if (!m) return false;
-  return enqueue(new Request{false, m, nullptr, 0});
+  return enqueue(new Request{Op::Chat, m, nullptr, 0});
+}
+
+static bool enqueueText(Op op, const char* text) {
+  if (s_busy || !configured()) return false;
+  char* m = text ? dupStr(text, strlen(text)) : nullptr;
+  if (text && !m) return false;
+  return enqueue(new Request{op, m, nullptr, 0});
+}
+
+bool listProjects() { return enqueueText(Op::Projects, nullptr); }
+
+bool startTask(const char* project, const char* prompt) {
+  if (!project || !*project || !prompt || !*prompt) return false;
+  JsonDocument d;
+  d["project"] = project;
+  d["prompt"] = prompt;
+  String body;
+  serializeJson(d, body);
+  return enqueueText(Op::StartTask, body.c_str());
+}
+
+bool stopTask(const char* taskId) {
+  if (!taskId || strlen(taskId) != 36) return false;
+  for (const char* p = taskId; *p; p++)
+    if (!isxdigit((unsigned char)*p) && *p != '-') return false;  // goes into the URL path
+  return enqueueText(Op::StopTask, taskId);
 }
 
 bool transcribe(const uint8_t* adpcm, size_t bytes) {
   if (s_busy || !configured() || !adpcm || !bytes) return false;
-  return enqueue(new Request{true, nullptr, adpcm, bytes});
+  return enqueue(new Request{Op::Transcribe, nullptr, adpcm, bytes});
 }
 
 void cancel() {

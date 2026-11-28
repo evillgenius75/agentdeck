@@ -24,8 +24,9 @@ class FakeDeck:
     """Minimal AgentDeck API: records requests; approvals resolve to `decision`
     after `decide_after` seconds ("pending" never resolves)."""
 
-    def __init__(self, decision="allow", decide_after=0.2, create_status=201):
+    def __init__(self, decision="allow", decide_after=0.2, create_status=201, message=None):
         self.decision = decision
+        self.message = message
         self.decide_after = decide_after
         self.create_status = create_status
         self.requests = []
@@ -74,7 +75,10 @@ class FakeDeck:
                             return self._send(200, {"id": "abc123", "decision": "cancelled"})
                         ready = time.monotonic() - deck.created_at >= deck.decide_after
                         if ready and deck.decision != "pending":
-                            return self._send(200, {"id": "abc123", "decision": deck.decision})
+                            resp = {"id": "abc123", "decision": deck.decision}
+                            if deck.message is not None:
+                                resp["message"] = deck.message
+                            return self._send(200, resp)
                         if time.monotonic() >= end:
                             return self._send(200, {"id": "abc123", "decision": "pending"})
                         time.sleep(0.02)
@@ -184,6 +188,33 @@ def test_allow_and_deny_output(env, monkeypatch, decision):
         assert created["summary"] == "rm -rf build"
         assert created["project"] == "widget"
         assert created["timeout_s"] == 60
+    finally:
+        deck.close()
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("use the staging db instead", "Denied from AgentDeck: use the staging db instead"),
+    ("line one\nline\ttwo\x07", "Denied from AgentDeck: line one line two"),
+    ("x" * 500, "Denied from AgentDeck: " + "x" * 200),
+    ("   ", "Denied from AgentDeck"),
+    (42, "Denied from AgentDeck"),
+])
+def test_deny_reason_is_passed_to_claude(env, monkeypatch, message, expected):
+    deck = FakeDeck(decision="deny", message=message)
+    try:
+        use(monkeypatch, deck.url)
+        d = json.loads(run(perm_event()))["hookSpecificOutput"]["decision"]
+        assert d == {"behavior": "deny", "message": expected}
+    finally:
+        deck.close()
+
+
+def test_allow_ignores_message(env, monkeypatch):
+    deck = FakeDeck(decision="allow", message="should not appear")
+    try:
+        use(monkeypatch, deck.url)
+        d = json.loads(run(perm_event()))["hookSpecificOutput"]["decision"]
+        assert d == {"behavior": "allow"}
     finally:
         deck.close()
 
@@ -377,3 +408,69 @@ def test_unknown_event_ignored(env, monkeypatch):
         assert deck.requests == []
     finally:
         deck.close()
+
+
+# ---- v1.1 hub target -------------------------------------------------------------
+
+def hub_config(env, hub_url, lan_url="http://127.0.0.1:9"):
+    (env / "config.json").write_text(json.dumps({"targets": [
+        {"url": lan_url, "token": TOKEN},
+        {"url": hub_url, "token": TOKEN, "kind": "hub"}]}))
+
+
+def test_hub_gets_approvals_instead_of_lan_device(env, monkeypatch):
+    hub, lan = FakeDeck(decision="allow"), FakeDeck(decision="deny")
+    try:
+        hub_config(env, hub.url, lan.url)
+        d = json.loads(run(perm_event()))["hookSpecificOutput"]["decision"]
+        assert d == {"behavior": "allow"}
+        assert any(r[1] == "/api/v1/approvals" for r in hub.requests)
+        assert lan.requests == []
+    finally:
+        hub.close()
+        lan.close()
+
+
+def test_hub_status_events_skip_lan_device(env, monkeypatch):
+    monkeypatch.setattr(hook, "send_detached", lambda fn: False)  # run inline for the test
+    hub, lan = FakeDeck(), FakeDeck()
+    try:
+        hub_config(env, hub.url, lan.url)
+        run({"session_id": "s1", "cwd": "/x/widget", "hook_event_name": "UserPromptSubmit", "prompt": "hi"})
+        posted = [r for r in hub.requests if r[1] == "/api/v1/events"]
+        assert len(posted) == 1 and posted[0][2]["event"] == "UserPromptSubmit"
+        assert isinstance(posted[0][2]["ts"], int)
+        assert lan.requests == []
+    finally:
+        hub.close()
+        lan.close()
+
+
+def test_send_detached_returns_at_once(tmp_path):
+    marker = tmp_path / "done"
+
+    def slow():
+        time.sleep(0.5)
+        marker.write_text("ok")
+
+    t0 = time.monotonic()
+    assert hook.send_detached(slow) is True
+    assert time.monotonic() - t0 < 0.3
+    end = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    assert marker.read_text() == "ok"
+
+
+def test_https_target_uses_tls(monkeypatch):
+    seen = {}
+
+    class Conn:
+        def __init__(self, host, port, timeout=None, context=None):
+            seen.update(host=host, port=port, context=context)
+            raise OSError("stop here")
+
+    monkeypatch.setattr(hook.http.client, "HTTPSConnection", Conn)
+    with pytest.raises(OSError):
+        hook.request({"url": "https://hub.example.ts.net", "token": "t"}, "GET", "/api/v1/health")
+    assert seen["host"] == "hub.example.ts.net" and seen["port"] == 443 and seen["context"] is not None

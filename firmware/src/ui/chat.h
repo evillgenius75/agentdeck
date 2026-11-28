@@ -24,4 +24,9 @@ void poll(uint32_t now);
 // Stop and discard a voice recording in progress (an approval took over).
 void cancelVoice();
 
+// v1.1 tasks: true if this session is a task started from this device (its
+// session id is the task id); stopTask asks the server to stop it.
+bool isTask(const char* sessionId);
+bool stopTask(const char* sessionId);
+
 }  // namespace ui::chat

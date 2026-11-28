@@ -33,7 +33,8 @@ def load_target(url_arg):
     try:
         with open(path) as f:
             cfg = json.load(f)
-        t = next((t for t in cfg.get("targets", []) if isinstance(t, dict) and t.get("url")), {})
+        t = next((t for t in cfg.get("targets", []) if isinstance(t, dict) and t.get("url")
+                  and t.get("kind", "agentdeck") == "agentdeck"), {})  # the device, not a hub
         url = url or t.get("url")
         token = token or t.get("token", "")
     except (OSError, ValueError):

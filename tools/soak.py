@@ -92,7 +92,9 @@ def load_target():
         targets = [{"url": env_url, "token": env_token or ""}]
     elif env_token and targets:
         targets = [dict(targets[0], token=env_token)] + targets[1:]
-    targets = [t for t in targets if isinstance(t, dict) and t.get("url")]
+    # The device itself: not a hub (v1.1) or legacy Pi Zero target.
+    targets = [t for t in targets if isinstance(t, dict) and t.get("url")
+               and t.get("kind", "agentdeck") == "agentdeck"]
     if not targets:
         return None
     return {"url": str(targets[0]["url"]).rstrip("/"), "token": str(targets[0].get("token") or "")}

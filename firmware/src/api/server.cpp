@@ -254,6 +254,9 @@ static bool lookupApproval(const char* id, core::Approval* out) {
       out->decision = a->decision;
       out->createdMs = a->createdMs;
       out->timeoutMs = a->timeoutMs;
+      out->reasonOpen = a->reasonOpen;
+      out->reasonUntilMs = a->reasonUntilMs;
+      memcpy(out->message, a->message, sizeof(out->message));
     }
     return a != nullptr;
   });
@@ -293,14 +296,15 @@ static void handleApprovalGet(AsyncWebServerRequest* req) {
   uint32_t wait = 0;
   if (const AsyncWebParameter* p = req->getParam("wait")) wait = (uint32_t)p->value().toInt();
   if (wait > kMaxWaitS) wait = kMaxWaitS;
-  if (a.decision != core::Decision::Pending || wait == 0) {
+  uint32_t now = app::nowMs();
+  if (a.answered(now) || wait == 0) {
     sendApproval(req, a);
     return;
   }
-  uint32_t now = app::nowMs();
   uint32_t deadline = now + wait * 1000u;
-  // Answer at expiry at the latest (the queue expires it on the next tick).
-  uint32_t expiry = now + a.remainingMs(now) + 1500;
+  // Answer at expiry (or when the deny-reason window closes) at the latest;
+  // the queue resolves it on the next tick.
+  uint32_t expiry = a.reasonOpen ? a.reasonUntilMs + 500 : now + a.remainingMs(now) + 1500;
   if ((int32_t)(expiry - deadline) < 0) deadline = expiry;
   xSemaphoreTake(s_waitMutex, portMAX_DELAY);
   Waiter* w = nullptr;
@@ -349,7 +353,7 @@ void loop() {
     }
     core::Approval a{};
     bool found = lookupApproval(w.id, &a);
-    if (!found || a.decision != core::Decision::Pending || (int32_t)(now - w.deadlineMs) >= 0) {
+    if (!found || a.answered(now) || (int32_t)(now - w.deadlineMs) >= 0) {
       memcpy(ready[n].id, w.id, sizeof(w.id));
       ready[n].req = std::move(w.req);
       n++;

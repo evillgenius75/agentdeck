@@ -9,6 +9,7 @@
 #include "../storage/chatlog.h"
 #include "../storage/logger.h"
 #include <time.h>
+#include "reason.h"
 #include "ui.h"
 
 namespace ui::chat {
@@ -37,6 +38,20 @@ static Row s_histRows[core::kChatKeep];
 static int s_histSel = 0;
 static void openHistory();
 static void pickHistory(int row);
+
+// v1.1 tasks (M9): "/task" lists the server's projects in the same panel,
+// then the next message (typed or spoken) starts Claude Code there.
+enum class ListMode : uint8_t { History, Projects };
+static ListMode s_listMode = ListMode::History;
+static lv_obj_t *s_histTitle, *s_histHint;
+static constexpr int kMaxProjects = 16;
+static char s_projNames[kMaxProjects][33];
+static int s_projCount = 0;
+static char s_taskProject[33] = "";       // set: the next message starts a task here
+static bool s_taskOp = false;             // a task request is in flight (its errors aren't chat history)
+static char s_taskIds[8][37];             // tasks started from here (session id = task id)
+static int s_taskNext = 0;
+static void setPlaceholder();
 
 void build(lv_obj_t* scr) {
   s_root = panel(scr);
@@ -128,12 +143,12 @@ void build(lv_obj_t* scr) {
   lv_obj_set_style_bg_color(s_hist, lv_color_hex(theme::kBg), 0);
   lv_obj_set_style_bg_opa(s_hist, LV_OPA_COVER, 0);
   lv_obj_remove_flag(s_hist, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t* ht = label(s_hist, &lv_font_montserrat_16, theme::kText);
-  lv_label_set_text(ht, LV_SYMBOL_LIST " Past conversations");
-  lv_obj_set_pos(ht, 10, 6);
-  lv_obj_t* hh = label(s_hist, &lv_font_montserrat_12, theme::kMuted);
-  lv_label_set_text(hh, "Press/tap: continue   Backspace: back");
-  lv_obj_align(hh, LV_ALIGN_BOTTOM_LEFT, 10, -4);
+  s_histTitle = label(s_hist, &lv_font_montserrat_16, theme::kText);
+  lv_label_set_text(s_histTitle, LV_SYMBOL_LIST " Past conversations");
+  lv_obj_set_pos(s_histTitle, 10, 6);
+  s_histHint = label(s_hist, &lv_font_montserrat_12, theme::kMuted);
+  lv_label_set_text(s_histHint, "Press/tap: continue   Backspace: back");
+  lv_obj_align(s_histHint, LV_ALIGN_BOTTOM_LEFT, 10, -4);
   s_histList = lv_obj_create(s_hist);
   lv_obj_remove_style_all(s_histList);
   lv_obj_set_pos(s_histList, 0, 30);
@@ -241,7 +256,25 @@ static void loadConversation(const core::ChatEntry& e, const char* note) {
 
 static bool historyOpen() { return s_hist && visible(s_hist); }
 
+static void renderProjects() {
+  if (s_histSel >= s_projCount) s_histSel = s_projCount - 1;
+  if (s_histSel < 0) s_histSel = 0;
+  for (int i = 0; i < (int)core::kChatKeep; i++) {
+    bool used = i < s_projCount;
+    show(s_histRows[i].root, used);
+    if (!used) continue;
+    setText(s_histRows[i].left, s_projNames[i]);
+    selectRow(s_histRows[i], i == s_histSel);
+  }
+  show(s_histEmpty, s_projCount == 0);
+  lv_label_set_text(s_histEmpty, "No projects on the server.\nThere: agentdeck_relay.py add-project");
+}
+
 static void renderHistory() {
+  if (s_listMode == ListMode::Projects) {
+    renderProjects();
+    return;
+  }
   const auto& ix = chatlog::index();
   size_t n = ix.size();
   if (s_histSel >= (int)n) s_histSel = (int)n - 1;
@@ -263,13 +296,66 @@ static void renderHistory() {
 
 static void openHistory() {
   chatlog::flush();
+  s_listMode = ListMode::History;
+  lv_label_set_text(s_histTitle, LV_SYMBOL_LIST " Past conversations");
+  lv_label_set_text(s_histHint, "Press/tap: continue   Backspace: back");
   s_histSel = 0;
   renderHistory();
   show(s_hist, true);
   lv_obj_scroll_to_y(s_histList, 0, LV_ANIM_OFF);
 }
 
+static void openProjects(const char* names) {
+  s_projCount = 0;
+  while (names && *names && s_projCount < kMaxProjects) {
+    size_t n = strcspn(names, "\n");
+    snprintf(s_projNames[s_projCount++], sizeof(s_projNames[0]), "%.*s", (int)n, names);
+    names += n + (names[n] == '\n');
+  }
+  s_listMode = ListMode::Projects;
+  lv_label_set_text(s_histTitle, LV_SYMBOL_PLAY " New task: pick a project");
+  lv_label_set_text(s_histHint, "Press/tap: choose   Backspace: cancel");
+  s_histSel = 0;
+  renderHistory();
+  show(s_hist, true);
+  lv_obj_scroll_to_y(s_histList, 0, LV_ANIM_OFF);
+}
+
+static void chooseProject(int row) {
+  if (row < 0 || row >= s_projCount) return;
+  show(s_hist, false);
+  snprintf(s_taskProject, sizeof(s_taskProject), "%s", s_projNames[row]);
+  char buf[200];
+  snprintf(buf, sizeof(buf),
+           "New task in %s. Type or speak what Claude should do, then Enter. It runs on the server; anything it "
+           "wants to change asks you here first. Backspace on empty cancels.",
+           s_taskProject);
+  addMessage(Kind::Info, buf);
+  setPlaceholder();
+}
+
+bool isTask(const char* sessionId) {
+  for (auto& t : s_taskIds)
+    if (t[0] && !strcmp(t, sessionId)) return true;
+  return false;
+}
+
+bool stopTask(const char* sessionId) {
+  if (!isTask(sessionId)) return false;
+  if (relay::busy()) {
+    toast("Chat server busy; try again in a moment");
+    return false;
+  }
+  if (!relay::stopTask(sessionId)) return false;
+  s_taskOp = true;
+  return true;
+}
+
 static void pickHistory(int row) {
+  if (s_listMode == ListMode::Projects) {
+    chooseProject(row);
+    return;
+  }
   const auto& ix = chatlog::index();
   if (row < 0 || row >= (int)ix.size()) return;
   if (relay::busy()) {
@@ -289,7 +375,7 @@ static void showHelp() {
   }
   char buf[300];
   snprintf(buf, sizeof(buf),
-           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation",
+           "Ask %s anything.\nEnter: send   Enter on empty / mic: speak\nBackspace on empty: back   Ball press: stop\n/new: new conversation   /task: start work in a project",
            url);
   addMessage(Kind::Info, buf);
 }
@@ -325,9 +411,13 @@ static void setVoice(Voice v) {
   s_voice = v;
   uint32_t col = v == Voice::Listening ? theme::kRed : v == Voice::Transcribing ? theme::kAmber : theme::kMuted;
   lv_obj_set_style_text_color(s_micIcon, lv_color_hex(col), 0);
-  if (v == Voice::None) lv_textarea_set_placeholder_text(s_input, "Ask the server...");
+  if (v == Voice::None) setPlaceholder();
   if (v == Voice::Transcribing) lv_textarea_set_placeholder_text(s_input, "Transcribing...");
   setBusy(v == Voice::Transcribing || relay::busy());
+}
+
+static void setPlaceholder() {
+  lv_textarea_set_placeholder_text(s_input, s_taskProject[0] ? "Describe the task; Enter starts it" : "Ask the server...");
 }
 
 static void startVoice() {
@@ -387,6 +477,39 @@ void cancelVoice() {
 static void sendInput() {
   const char* text = lv_textarea_get_text(s_input);
   if (!text[0]) return;
+  if (!strcmp(text, "/task")) {
+    if (!relay::configured()) {
+      showHelp();
+      return;
+    }
+    if (relay::busy() || !relay::listProjects()) {
+      toast("Still answering; press the ball to stop");
+      return;
+    }
+    s_taskOp = true;
+    lv_textarea_set_text(s_input, "");
+    setBusy(true);
+    return;
+  }
+  if (s_taskProject[0]) {  // v1.1: this message starts a task
+    if (relay::busy()) {
+      toast("Still answering; press the ball to stop");
+      return;
+    }
+    if (!relay::startTask(s_taskProject, text)) {
+      addMessage(Kind::Error, "Couldn't send the task.");
+      return;
+    }
+    char buf[300];
+    snprintf(buf, sizeof(buf), LV_SYMBOL_PLAY " [%s] %s", s_taskProject, text);
+    addMessage(Kind::User, buf);
+    s_taskOp = true;
+    s_taskProject[0] = 0;
+    setPlaceholder();
+    lv_textarea_set_text(s_input, "");
+    setBusy(true);
+    return;
+  }
   if (!strcmp(text, "/history")) {
     lv_textarea_set_text(s_input, "");
     openHistory();
@@ -433,7 +556,7 @@ static void sendInput() {
 
 void input(int key, const Nav& nav, uint32_t now) {
   if (historyOpen()) {
-    int n = (int)chatlog::index().size();
+    int n = s_listMode == ListMode::Projects ? s_projCount : (int)chatlog::index().size();
     if (nav.steps && n) {
       s_histSel += nav.steps;
       renderHistory();
@@ -468,7 +591,11 @@ void input(int key, const Nav& nav, uint32_t now) {
     sendInput();
   } else if (key == 0x08) {
     if (lv_textarea_get_text(s_input)[0]) lv_textarea_delete_char(s_input);
-    else leave();
+    else if (s_taskProject[0]) {  // cancel the task being described
+      s_taskProject[0] = 0;
+      setPlaceholder();
+      addMessage(Kind::Info, "Task cancelled.");
+    } else leave();
   } else if (key >= 0x20 && key < 0x7f) {
     lv_textarea_add_char(s_input, (uint32_t)key);
   }
@@ -513,7 +640,12 @@ void poll(uint32_t now) {
         if (!active()) toast(LV_SYMBOL_OK " Chat reply ready (press T)");
         break;
       case relay::EventKind::Error: {
-        bool wasVoice = s_voice != Voice::None;
+        if (reason::ownsTranscript()) {  // the deny-reason panel's recording
+          reason::onTranscript(false, nullptr);
+          break;
+        }
+        bool wasVoice = s_voice != Voice::None || s_taskOp;
+        s_taskOp = false;
         s_current = nullptr;
         if (s_voice == Voice::Transcribing) {
           audio::mic::release();
@@ -528,7 +660,37 @@ void poll(uint32_t now) {
         s_pendingUser = "";
         break;
       }
+      case relay::EventKind::Projects:
+        s_taskOp = false;
+        setBusy(false);
+        openProjects(e.text);
+        break;
+      case relay::EventKind::TaskStarted: {
+        s_taskOp = false;
+        setBusy(false);
+        const char* t = e.text ? e.text : "";
+        const char* tab = strchr(t, '\t');
+        if (tab && tab - t == 36) {
+          snprintf(s_taskIds[s_taskNext], sizeof(s_taskIds[0]), "%.36s", t);
+          s_taskNext = (s_taskNext + 1) % 8;
+        }
+        char buf[160];
+        snprintf(buf, sizeof(buf), "Task started in %s. It shows as a card on Home; open it and press K to stop it.",
+                 tab ? tab + 1 : "the project");
+        addMessage(Kind::Info, buf);
+        if (!active()) toast(LV_SYMBOL_PLAY " Task started");
+        break;
+      }
+      case relay::EventKind::TaskStopped:
+        s_taskOp = false;
+        setBusy(false);
+        toast(LV_SYMBOL_STOP " Task stopped");
+        break;
       case relay::EventKind::Transcript:
+        if (reason::ownsTranscript()) {
+          reason::onTranscript(true, e.text);
+          break;
+        }
         audio::mic::release();
         setVoice(Voice::None);
         if (e.text && e.text[0]) {

@@ -18,6 +18,7 @@
 #include "../core/format.h"
 #include "../input/input.h"
 #include "../input/touch.h"
+#include "../net/hub_client.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
 #include "../storage/chatlog.h"
@@ -25,6 +26,7 @@
 #include "../storage/sdcard.h"
 #include "chat.h"
 #include "port.h"
+#include "reason.h"
 #include "settings.h"
 #include "textentry.h"
 #include "wizard.h"
@@ -86,7 +88,7 @@ struct Card {
   lv_obj_t *root, *icon, *spinner, *project, *right, *detail;
 };
 static Card s_cards[core::kMaxSessions];
-static lv_obj_t *s_barTime, *s_barAttn, *s_barMute, *s_barWifi, *s_barBatt;
+static lv_obj_t *s_barTime, *s_barAttn, *s_barMute, *s_barWifi, *s_barBatt, *s_barHub;
 static lv_obj_t *s_list, *s_idle, *s_detail;
 static lv_obj_t *s_idleClock, *s_idleDate, *s_idleNet, *s_idleHint;
 static lv_obj_t *s_dTitle, *s_dState, *s_dMeta, *s_dMsg, *s_dTools;
@@ -130,7 +132,9 @@ static void buildBar(lv_obj_t* scr) {
   s_barWifi = label(bar, &lv_font_montserrat_14, theme::kText);
   lv_obj_align(s_barWifi, LV_ALIGN_RIGHT_MID, -72, 0);
   s_barMute = label(bar, &lv_font_montserrat_14, theme::kAmber);
-  lv_obj_align(s_barMute, LV_ALIGN_RIGHT_MID, -98, 0);
+  lv_obj_align(s_barMute, LV_ALIGN_RIGHT_MID, -120, 0);
+  s_barHub = label(bar, &lv_font_montserrat_14, theme::kMuted);  // v1.1: relay hub stream
+  lv_obj_align(s_barHub, LV_ALIGN_RIGHT_MID, -98, 0);
 }
 
 static void openDetail();
@@ -438,6 +442,13 @@ static void renderBar(uint32_t now) {
   uint32_t wc = !up ? theme::kRed : bars >= 3 ? theme::kGreen : bars >= 2 ? theme::kText : theme::kAmber;
   lv_obj_set_style_text_color(s_barWifi, lv_color_hex(wc), 0);
   setText(s_barWifi, up ? LV_SYMBOL_WIFI : LV_SYMBOL_WIFI "!");
+  hub::Status hs = hub::status();
+  lv_obj_set_style_text_color(s_barHub, lv_color_hex(hs == hub::Status::Connected ? theme::kGreen : theme::kAmber), 0);
+  setText(s_barHub, hs == hub::Status::Off ? "" : LV_SYMBOL_LOOP);
+  if (uint32_t lost = hub::takeSendFailures()) {
+    (void)lost;
+    toast(LV_SYMBOL_WARNING " Couldn't send the decision: answer in the terminal");
+  }
 
   static uint32_t lastBatt = 0;
   if (lastBatt == 0 || now - lastBatt > 5000) {
@@ -567,6 +578,8 @@ static void renderDetail(uint32_t now) {
     core::formatDuration(now - t.atMs, a, sizeof(a));
     n += snprintf(buf + n, sizeof(buf) - n, "\n  %s   %s ago", t.tool, a);
   }
+  if (chat::isTask(s->id) && n < (int)sizeof(buf))
+    snprintf(buf + n, sizeof(buf) - n, "\n\nStarted from this device.  K: stop the task");
   setText(s_dTools, buf);
 }
 
@@ -585,6 +598,7 @@ static bool refreshApproval(uint32_t now) {
     return !wasId || !f || strcmp(prevId, f->id) != 0;
   });
   if (changed && s_apprActive) {
+    reason::finishNow();  // a new approval takes the screen: send any reason typed so far
     s_modalShownMs = now;
     s_hold.reset(now);
     chat::cancelVoice();  // FR-10.5: approvals come first
@@ -716,6 +730,21 @@ static void homeKey(int k, uint32_t now) {
   s_pending = true;
 }
 
+// v1.1 tasks: K on a task's detail screen, then Y within 5 s, stops it.
+static uint32_t s_stopArmedMs = 0;
+static void detailKey(int k, uint32_t now) {
+  int c = tolower(k);
+  if (c == 'k' && chat::isTask(s_detailId)) {
+    s_stopArmedMs = now ? now : 1;
+    toast("Stop this task? Press Y");
+  } else if (c == 'y' && s_stopArmedMs && now - s_stopArmedMs < 5000) {
+    s_stopArmedMs = 0;
+    if (chat::stopTask(s_detailId)) toast("Stopping the task...");
+  } else {
+    s_stopArmedMs = 0;
+  }
+}
+
 static void power(uint32_t now);
 
 static void wake(uint32_t now) {
@@ -776,6 +805,15 @@ static void decideFront(bool allow, core::DecidedVia via, uint32_t now) {
     snprintf(buf, sizeof(buf), allow ? LV_SYMBOL_OK " Allowed %s" : LV_SYMBOL_CLOSE " Denied %s", tool);
     toast(buf);
     logger::printf("[approval] %s %s via %s", allow ? "allowed" : "denied", id, core::viaName(via));
+    if (!allow) {  // v1.1: offer to tell Claude why while the hook waits
+      uint32_t until = 0;
+      app::withAll([&](core::SessionStore&, core::ApprovalQueue& q) {
+        const core::Approval* a = q.find(id);
+        if (a && a->reasonOpen) until = a->reasonUntilMs;
+        return true;
+      });
+      if (until) reason::open(id, tool, until);
+    }
   } else {
     toast("That request already ended");
   }
@@ -903,6 +941,10 @@ static void handleInput(uint32_t now) {
     return;
   }
 
+  if (reason::active()) {  // v1.1: optional reason after a deny
+    reason::input(k, tb);
+    return;
+  }
   // Text entry takes the raw keys and trackball (cursor movement).
   if (textentry::active()) {
     textentry::input(k, tb);
@@ -953,6 +995,8 @@ static void handleInput(uint32_t now) {
     if (s_view != View::Home) goHome();
   } else if (k > 0 && s_view == View::Home) {
     homeKey(k, now);
+  } else if (k > 0 && s_view == View::Detail) {
+    detailKey(k, now);
   }
   if (s_view == View::Detail) renderDetail(now);
 }
@@ -1025,6 +1069,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   wizard::build(scr);
   chat::build(scr);
   textentry::build(scr);
+  reason::build(scr);   // under both prompts
   buildOtaModal(scr);  // under the approval modal
   buildModal(scr);
   buildFlash();
@@ -1065,6 +1110,7 @@ void loop() {
     refreshApproval(now);
   }
   tickHold(now);
+  reason::tick(now);
   refreshOta(now);
   wizard::render(now);
   settings::render(now);

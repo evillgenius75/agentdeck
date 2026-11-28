@@ -11,7 +11,12 @@
 Run it again to change the URL/token; it updates its own entries in place.
 Undo with uninstall.py.
 
-Usage: python3 host/install.py [--url URL] [--token TOKEN] [--yes] [--dry-run]
+Hub (v1.1): `install.py --hub` instead points the hook at the relay on your
+server (asks for its URL and a hook token from `agentdeck_relay.py add-hook
+NAME`), so the device gets cards and approvals on any network. A LAN device
+target is kept but unused while a hub is set; `--remove-hub` goes back to it.
+
+Usage: python3 host/install.py [--hub | --remove-hub] [--url URL] [--token TOKEN] [--yes] [--dry-run]
 Python 3.9+, standard library only.
 """
 import argparse
@@ -176,13 +181,13 @@ def check_device(url, token):
     import agentdeck_hook as hook  # noqa: E402
     target = {"url": url, "token": token}
     try:
-        st, health = hook.request(target, "GET", "/api/v1/health", connect_s=2.0, total_s=4.0)
+        st, health = hook.request(target, "GET", "/api/v1/health", connect_s=4.0, total_s=8.0)
     except Exception as e:
         return False, "device not reachable at %s (%s)" % (url, e)
     if st != 200:
         return False, "health check returned HTTP %s" % st
     try:
-        st2, _ = hook.request(target, "GET", "/api/v1/sessions", connect_s=2.0, total_s=4.0)
+        st2, _ = hook.request(target, "GET", "/api/v1/sessions", connect_s=4.0, total_s=8.0)
     except Exception as e:
         return False, "token check failed (%s)" % e
     if st2 != 200:
@@ -201,18 +206,7 @@ def read_existing_config():
         return {}
 
 
-def write_config(url, token, existing):
-    cfg = dict(existing)
-    targets = [t for t in cfg.get("targets", []) if isinstance(t, dict)]
-    # Replace the first AgentDeck target; keep any others (e.g. a Pi Zero).
-    idx = next((i for i, t in enumerate(targets) if t.get("kind", "agentdeck") == "agentdeck"), None)
-    entry = {"url": url, "token": token}
-    if idx is None:
-        targets.insert(0, entry)
-    else:
-        targets[idx] = dict(targets[idx], **entry)
-    cfg["targets"] = targets
-    cfg.setdefault("approval_timeout_s", DEFAULT_APPROVAL_TIMEOUT_S)
+def save_config(cfg):
     os.makedirs(agentdeck_dir(), exist_ok=True)
     path = os.path.join(agentdeck_dir(), "config.json")
     tmp = path + ".tmp"
@@ -222,7 +216,28 @@ def write_config(url, token, existing):
         f.write("\n")
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
-    return path, cfg
+    return path
+
+
+def write_config(url, token, existing, kind="agentdeck"):
+    cfg = dict(existing)
+    targets = [t for t in cfg.get("targets", []) if isinstance(t, dict)]
+    # Replace the first target of this kind; keep any others (e.g. a Pi Zero).
+    idx = next((i for i, t in enumerate(targets) if t.get("kind", "agentdeck") == kind), None)
+    entry = {"url": url, "token": token}
+    if kind != "agentdeck":
+        entry["kind"] = kind
+    if idx is None:
+        # A LAN device goes first (tools/ota.py and soak.py use it); a hub goes last.
+        if kind == "agentdeck":
+            targets.insert(0, entry)
+        else:
+            targets.append(entry)
+    else:
+        targets[idx] = dict(targets[idx], **entry)
+    cfg["targets"] = targets
+    cfg.setdefault("approval_timeout_s", DEFAULT_APPROVAL_TIMEOUT_S)
+    return save_config(cfg), cfg
 
 
 def install_hook_file():
@@ -240,24 +255,49 @@ def main(argv=None):
     ap.add_argument("--yes", action="store_true", help="don't ask before writing settings.json")
     ap.add_argument("--dry-run", action="store_true", help="show what would change; write nothing")
     ap.add_argument("--skip-check", action="store_true", help="don't contact the device")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--hub", action="store_true", help="report through the relay hub on your server (v1.1)")
+    mode.add_argument("--remove-hub", action="store_true", help="stop using the hub; back to the LAN device")
     args = ap.parse_args(argv)
 
     existing = read_existing_config()
+    if args.remove_hub:
+        targets = [t for t in existing.get("targets", []) if isinstance(t, dict)]
+        kept = [t for t in targets if t.get("kind") != "hub"]
+        if len(kept) == len(targets):
+            print("No hub configured; nothing to do.")
+            return 0
+        if args.dry_run:
+            print("(dry run) would remove the hub target")
+            return 0
+        print("Removed the hub. Wrote %s" % save_config(dict(existing, targets=kept)))
+        return 0
+    kind = "hub" if args.hub else "agentdeck"
     prev = next((t for t in existing.get("targets", []) if isinstance(t, dict)
-                 and t.get("kind", "agentdeck") == "agentdeck"), {})
+                 and t.get("kind", "agentdeck") == kind), {})
     url = args.url
     if not url:
-        default = prev.get("url") or DEFAULT_URL
-        url = (input("Device URL [%s]: " % default).strip() if not args.yes else "") or default
+        default = prev.get("url") or ("" if args.hub else DEFAULT_URL)
+        what = "Hub URL (your relay, e.g. https://server.tailnet.ts.net)" if args.hub else "Device URL"
+        url = (input("%s [%s]: " % (what, default)).strip() if not args.yes else "") or default
+    if not url:
+        print("A hub URL is required.")
+        return 2
+    if args.hub and not url.startswith("https://"):
+        print("The hub URL must start with https:// (the token crosses the internet).")
+        return 2
     token = args.token
     if not token:
         if prev.get("token") and args.yes:
             token = prev["token"]
         else:
             hint = " (Enter keeps the current one)" if prev.get("token") else ""
-            token = getpass.getpass("Pairing token from the device%s: " % hint).strip() or prev.get("token", "")
+            what = ("Hook token (on the server: agentdeck_relay.py add-hook NAME)" if args.hub
+                    else "Pairing token from the device")
+            token = getpass.getpass("%s%s: " % (what, hint)).strip() or prev.get("token", "")
     if not token:
-        print("A pairing token is required (on the device: S, then Pairing token).")
+        print("A hook token is required (on the server: agentdeck_relay.py add-hook NAME)." if args.hub
+              else "A pairing token is required (on the device: S, then Pairing token).")
         return 2
 
     if not args.skip_check:
@@ -284,7 +324,7 @@ def main(argv=None):
         return 0
 
     dst = install_hook_file()
-    cfg_path, _ = write_config(url, token, existing)
+    cfg_path, _ = write_config(url, token, existing, kind)
     print("Installed %s\nWrote %s (mode 600)" % (dst, cfg_path))
 
     if changed:

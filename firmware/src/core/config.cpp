@@ -18,6 +18,7 @@ void setDefaults(Config& c) {
   c.brightness = 12;
   c.screenTimeoutS = 300;
   c.legacyStatusEnabled = true;
+  c.hubEnabled = true;
 }
 
 int16_t parseClock(const char* s) {
@@ -109,6 +110,7 @@ bool parseConfig(const char* json, size_t len, Config& c) {
   if (st >= 0 && st <= 3600) c.screenTimeoutS = (uint16_t)st;
 
   if (o["legacy_status_enabled"].is<bool>()) c.legacyStatusEnabled = o["legacy_status_enabled"];
+  if (o["hub_enabled"].is<bool>()) c.hubEnabled = o["hub_enabled"];
 
   const char* ru = o["relay"]["url"] | "";
   const char* rt = o["relay"]["token"] | "";
@@ -144,6 +146,7 @@ size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty) {
   doc["brightness"] = c.brightness;
   doc["screen_timeout_s"] = c.screenTimeoutS;
   doc["legacy_status_enabled"] = c.legacyStatusEnabled;
+  doc["hub_enabled"] = c.hubEnabled;
   if (c.relayUrl[0]) {
     doc["relay"]["url"] = c.relayUrl;
     doc["relay"]["token"] = c.relayToken;

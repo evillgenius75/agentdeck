@@ -12,8 +12,11 @@ ParseStatus parseEvent(const char* body, size_t len, EventRequest& out) {
   out.ev = Event{};
   if (deserializeJson(out.doc, body, len) != DeserializationError::Ok) return ParseStatus::BadJson;
   if (!out.doc.is<JsonObject>()) return ParseStatus::BadJson;
-  JsonObjectConst o = out.doc.as<JsonObjectConst>();
+  return parseEventObject(out.doc.as<JsonObjectConst>(), out.ev);
+}
 
+ParseStatus parseEventObject(JsonObjectConst o, Event& ev) {
+  ev = Event{};
   const char* sid = optStr(o["session_id"]);
   const char* evName = optStr(o["event"]);
   if (!sid || !*sid || !evName) return ParseStatus::MissingField;
@@ -22,19 +25,19 @@ ParseStatus parseEvent(const char* body, size_t len, EventRequest& out) {
   if (t == EventType::Unknown || t == EventType::ApprovalCreated || t == EventType::ApprovalResolved)
     return ParseStatus::BadValue;
 
-  out.ev.sessionId = sid;
-  out.ev.type = t;
-  out.ev.project = optStr(o["project"]);
-  out.ev.host = optStr(o["host"]);
-  out.ev.tool = optStr(o["tool"]);
-  out.ev.message = optStr(o["message"]);
+  ev.sessionId = sid;
+  ev.type = t;
+  ev.project = optStr(o["project"]);
+  ev.host = optStr(o["host"]);
+  ev.tool = optStr(o["tool"]);
+  ev.message = optStr(o["message"]);
   // "error" may be a bool or a message string; any truthy value counts.
   JsonVariantConst err = o["error"];
-  if (err.is<bool>()) out.ev.error = err.as<bool>();
+  if (err.is<bool>()) ev.error = err.as<bool>();
   else if (err.is<const char*>()) {
     const char* e = err.as<const char*>();
-    out.ev.error = e && *e;
-    if (out.ev.error && !out.ev.message) out.ev.message = e;
+    ev.error = e && *e;
+    if (ev.error && !ev.message) ev.message = e;
   }
   return ParseStatus::Ok;
 }
@@ -71,26 +74,32 @@ ParseStatus parseApproval(const char* body, size_t len, ApprovalBody& out) {
   out.req = ApprovalRequest{};
   if (deserializeJson(out.doc, body, len) != DeserializationError::Ok) return ParseStatus::BadJson;
   if (!out.doc.is<JsonObject>()) return ParseStatus::BadJson;
-  JsonObjectConst o = out.doc.as<JsonObjectConst>();
+  return parseApprovalObject(out.doc.as<JsonObjectConst>(), out.req);
+}
+
+ParseStatus parseApprovalObject(JsonObjectConst o, ApprovalRequest& req) {
+  req = ApprovalRequest{};
   const char* sid = optStr(o["session_id"]);
   const char* tool = optStr(o["tool"]);
   if (!sid || !*sid || !tool || !*tool) return ParseStatus::MissingField;
   JsonVariantConst t = o["timeout_s"];
   if (!t.isNull() && !t.is<int64_t>()) return ParseStatus::BadValue;
-  out.req.sessionId = sid;
-  out.req.tool = tool;
-  out.req.project = optStr(o["project"]);
-  out.req.host = optStr(o["host"]);
-  out.req.summary = optStr(o["summary"]);
-  out.req.detail = optStr(o["detail"]);
-  out.req.timeoutS = clampApprovalTimeout(t.isNull() ? 0 : t.as<int64_t>());
+  req.sessionId = sid;
+  req.tool = tool;
+  req.project = optStr(o["project"]);
+  req.host = optStr(o["host"]);
+  req.summary = optStr(o["summary"]);
+  req.detail = optStr(o["detail"]);
+  req.timeoutS = clampApprovalTimeout(t.isNull() ? 0 : t.as<int64_t>());
   return ParseStatus::Ok;
 }
 
 void writeApproval(const Approval& a, uint32_t nowMs, JsonObject out) {
   out["id"] = a.id;
-  out["decision"] = decisionName(a.decision);
-  out["remaining_s"] = a.decision == Decision::Pending ? (a.remainingMs(nowMs) + 999) / 1000 : 0;
+  bool done = a.answered(nowMs);
+  out["decision"] = done ? decisionName(a.decision) : "pending";
+  out["remaining_s"] = done ? 0 : (a.remainingMs(nowMs) + 999) / 1000;
+  if (done && a.message[0]) out["message"] = a.message;
 }
 
 bool bearerMatches(const char* headerValue, const char* expectedToken) {

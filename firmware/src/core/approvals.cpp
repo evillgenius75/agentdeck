@@ -57,6 +57,20 @@ const Approval* ApprovalQueue::find(const char* id) const {
   return nullptr;
 }
 
+Approval* ApprovalQueue::findHub(const char* hubId) {
+  for (auto& a : slots_)
+    if (a.used && a.hub && strcmp(a.hubId, hubId) == 0) return &a;
+  return nullptr;
+}
+
+Approval* ApprovalQueue::nextUnreported(uint32_t nowMs) {
+  for (auto& a : slots_)
+    if (a.used && a.hub && !a.reported && (a.decision == Decision::Allow || a.decision == Decision::Deny) &&
+        a.answered(nowMs))
+      return &a;
+  return nullptr;
+}
+
 const Approval* ApprovalQueue::front() const {
   const Approval* best = nullptr;
   for (auto& a : slots_)
@@ -83,8 +97,25 @@ Approval* ApprovalQueue::decide(const char* id, bool allow, uint32_t nowMs) {
   Approval* a = const_cast<Approval*>(f);
   a->decision = allow ? Decision::Allow : Decision::Deny;
   a->decidedMs = nowMs;
+  if (!allow) {
+    uint32_t left = a->remainingMs(nowMs) + kReasonSlackMs;
+    a->reasonOpen = true;
+    a->reasonUntilMs = nowMs + (left < kReasonWindowMs ? left : kReasonWindowMs);
+  }
   version_++;
   return a;
+}
+
+bool ApprovalQueue::setReason(const char* id, const char* text, uint32_t nowMs) {
+  for (auto& a : slots_) {
+    if (!a.used || strcmp(a.id, id) != 0) continue;
+    if (!a.reasonOpen || (int32_t)(nowMs - a.reasonUntilMs) >= 0) return false;
+    copyStr(a.message, sizeof(a.message), text ? text : "");
+    a.reasonOpen = false;
+    version_++;
+    return true;
+  }
+  return false;
 }
 
 Approval* ApprovalQueue::cancel(const char* id, uint32_t nowMs) {

@@ -36,6 +36,7 @@ struct Config {
   bool legacyStatusEnabled;
   char relayUrl[kRelayUrlLen];      // e.g. "https://server.tailnet.ts.net", "" = chat off
   char relayToken[kRelayTokenLen];
+  bool hubEnabled;  // v1.1: keep a stream open to the relay hub (needs relayUrl)
 };
 
 // Chat relay settings are accepted only if the URL is http(s) and the token

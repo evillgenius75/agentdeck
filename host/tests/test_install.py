@@ -156,3 +156,21 @@ def test_uninstall_round_trip(home):
     assert (home / ".agentdeck").exists()
     assert uninstall.main(["--yes", "--purge"]) == 0
     assert not (home / ".agentdeck").exists()
+
+
+def test_install_hub_keeps_lan_target(home):
+    (home / ".agentdeck").mkdir()
+    (home / ".agentdeck" / "config.json").write_text(json.dumps(
+        {"targets": [{"url": "http://agentdeck.local:8080", "token": "lan"}]}))
+    assert install.main(["--hub", "--url", "https://srv.tail1234.ts.net", "--token", TOKEN,
+                         "--yes", "--skip-check"]) == 0
+    cfg = json.loads((home / ".agentdeck" / "config.json").read_text())
+    assert cfg["targets"] == [{"url": "http://agentdeck.local:8080", "token": "lan"},
+                              {"url": "https://srv.tail1234.ts.net", "token": TOKEN, "kind": "hub"}]
+    assert install.main(["--remove-hub"]) == 0
+    cfg = json.loads((home / ".agentdeck" / "config.json").read_text())
+    assert cfg["targets"] == [{"url": "http://agentdeck.local:8080", "token": "lan"}]
+
+
+def test_install_hub_requires_https(home):
+    assert install.main(["--hub", "--url", "http://srv:8788", "--token", TOKEN, "--yes", "--skip-check"]) == 2

@@ -20,6 +20,14 @@ constexpr uint32_t kMinApprovalTimeoutS = 5;
 constexpr uint32_t kMaxApprovalTimeoutS = 600;
 constexpr uint32_t kKeepResolvedMs = 120000;  // late long-polls still see the result
 constexpr uint32_t kKeyGuardMs = 500;         // FR-6.1
+// v1.1 deny with a reason: after a deny the device offers a short window to
+// attach a message for Claude. The hook keeps seeing "pending" until the
+// window closes (reason sent, skipped or timed out), but never past the
+// approval's own timeout + kReasonSlackMs, so the hook's deadline is never hit.
+constexpr size_t kReasonLen = 201;            // 200 bytes + NUL (UTF-8 safe truncation)
+constexpr uint32_t kReasonWindowMs = 20000;
+constexpr uint32_t kReasonSlackMs = 2000;
+constexpr size_t kHubIdLen = 33;              // v1.1: hub approval ids are 32 hex chars
 
 enum class Decision : uint8_t { Pending, Allow, Deny, Expired, Cancelled };
 const char* decisionName(Decision d);
@@ -50,6 +58,17 @@ struct Approval {
   uint32_t decidedMs;
   uint8_t via;           // DecidedVia, set by the device UI when allowed/denied there
   bool logged;           // decision written to the SD log
+  bool reasonOpen;       // deny decided, reason window still open
+  uint32_t reasonUntilMs;
+  char message[kReasonLen];  // optional deny reason
+  bool hub;              // v1.1: from the relay hub; the decision is POSTed back there
+  char hubId[kHubIdLen];
+  bool reported;         // hub: decision sent (or given up)
+
+  // The hook may be told the decision (reason window closed).
+  bool answered(uint32_t nowMs) const {
+    return decision != Decision::Pending && !(reasonOpen && (int32_t)(reasonUntilMs - nowMs) > 0);
+  }
 
   uint32_t remainingMs(uint32_t nowMs) const {
     uint32_t age = nowMs - createdMs;
@@ -64,6 +83,11 @@ class ApprovalQueue {
   Approval* create(const ApprovalRequest& r, const char* id, uint32_t nowMs);
 
   const Approval* find(const char* id) const;
+  Approval* findHub(const char* hubId);  // any state
+
+  // v1.1 hub: the next answered (allow/deny) hub approval whose decision
+  // hasn't been sent yet, or nullptr. Mark it reported before sending.
+  Approval* nextUnreported(uint32_t nowMs);
 
   // Oldest pending approval, or nullptr.
   const Approval* front() const;
@@ -74,6 +98,10 @@ class ApprovalQueue {
   // Physical keypress on the front approval. Returns the decided approval,
   // or nullptr if there is none or the id doesn't match the front.
   Approval* decide(const char* id, bool allow, uint32_t nowMs);
+
+  // Attach a deny reason while the window is open, or close it without one
+  // (text == nullptr or ""). Returns false if the window isn't open.
+  bool setReason(const char* id, const char* text, uint32_t nowMs);
 
   // DELETE from the host (answered in the terminal). Pending only.
   Approval* cancel(const char* id, uint32_t nowMs);
@@ -91,6 +119,10 @@ class ApprovalQueue {
         changed = true;
         version_++;
         onExpire(a);
+      } else if (a.reasonOpen && (int32_t)(nowMs - a.reasonUntilMs) >= 0) {
+        a.reasonOpen = false;
+        changed = true;
+        version_++;
       } else if (a.decision != Decision::Pending && a.logged && nowMs - a.decidedMs >= kKeepResolvedMs) {
         a.used = false;
         changed = true;
@@ -103,7 +135,7 @@ class ApprovalQueue {
   template <typename Fn>
   void forEachUnlogged(Fn fn) {
     for (auto& a : slots_)
-      if (a.used && a.decision != Decision::Pending && !a.logged) fn(a);
+      if (a.used && a.decision != Decision::Pending && !a.reasonOpen && !a.logged) fn(a);
   }
 
   uint32_t version() const { return version_; }

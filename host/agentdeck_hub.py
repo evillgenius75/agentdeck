@@ -1,0 +1,290 @@
+"""AgentDeck hub (v1.1 M8): lets hooks and the device meet at the relay, so
+cards and approvals work when the device is on any network.
+
+Hooks talk to the hub exactly as they talk to the device on the LAN
+(POST /api/v1/events, POST/GET/DELETE /api/v1/approvals). The device keeps one
+outbound stream open (GET /api/v1/stream) and receives:
+
+  {"type":"reset"}                                   on (re)connect, then a replay:
+  {"type":"event","age_ms":N,"event":{...hook body...}}   (same body the hook posted)
+  {"type":"approval","id","session_id","project","host","tool","summary","detail","remaining_s"}
+  {"type":"approval_closed","id","decision"}         cancelled / expired / decided elsewhere
+  {"type":"ping"}                                    every 15 s when idle
+
+The device applies events with its own session logic (FR-3), so there is one
+state machine, on the device. Decisions come back on
+POST /api/v1/approvals/{id}/decision, which only the device token may call.
+
+The hub never decides anything itself. An approval created while no device is
+connected is refused (503), so the hook falls back to the terminal at once.
+State is in memory only. Standard library only.
+"""
+import collections
+import secrets
+import threading
+import time
+
+EVENT_TYPES = {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+               "Notification", "Stop", "SessionEnd"}
+MAX_EVENTS = 200                 # replay ring
+EVENT_MAX_AGE_S = 24 * 3600      # FR-3.2: sessions drop after 24 h
+MAX_PENDING = 8                  # same as the device
+KEEP_RESOLVED_S = 120            # late long-polls still see the result
+DEFAULT_TIMEOUT_S = 60
+MIN_TIMEOUT_S, MAX_TIMEOUT_S = 5, 600
+MAX_WAIT_S = 25
+PING_EVERY_S = 15
+REASON_MAX = 200
+
+# Field limits, matching the device's buffers (core/session.h, core/approvals.h).
+LIMITS = {"session_id": 63, "project": 47, "host": 31, "tool": 31, "message": 200,
+          "summary": 160, "detail": 1024}
+
+
+def _clip(v, n):
+    if not isinstance(v, str):
+        return None
+    v = v[:n]
+    return v
+
+
+def _clean_line(text, n):
+    if not isinstance(text, str):
+        return ""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())[:n]
+
+
+class Approval:
+    __slots__ = ("id", "req", "created", "timeout_s", "decision", "decided", "message", "via")
+
+    def __init__(self, aid, req, now, timeout_s):
+        self.id = aid
+        self.req = req
+        self.created = now
+        self.timeout_s = timeout_s
+        self.decision = "pending"
+        self.decided = None
+        self.message = None
+        self.via = None
+
+    def remaining(self, now):
+        return max(0.0, self.created + self.timeout_s - now)
+
+    def public(self, now):
+        d = {"id": self.id, "decision": self.decision,
+             "remaining_s": int(-(-self.remaining(now) // 1)) if self.decision == "pending" else 0}
+        if self.decision == "deny" and self.message:
+            d["message"] = self.message
+        return d
+
+    def announce(self, now):
+        d = {"type": "approval", "id": self.id, "remaining_s": int(self.remaining(now))}
+        d.update(self.req)
+        return d
+
+
+class Hub:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.cond = threading.Condition()
+        self.events = collections.deque(maxlen=MAX_EVENTS)  # (seq, t, body)
+        self.seq = 0
+        self.approvals = {}
+        self.devices = 0
+        self.version = 0  # bumps on any approval change
+        self.last_ts = {}  # session_id -> newest hook timestamp seen
+
+    # ---- housekeeping (call with the lock held) ----
+    def _tick(self, now):
+        changed = False
+        for a in list(self.approvals.values()):
+            if a.decision == "pending" and a.remaining(now) <= 0:
+                a.decision, a.decided = "expired", now
+                changed = True
+            elif a.decision != "pending" and now - a.decided >= KEEP_RESOLVED_S:
+                del self.approvals[a.id]
+        while self.events and now - self.events[0][1] > EVENT_MAX_AGE_S:
+            self.events.popleft()
+        if changed:
+            self.version += 1
+            self.cond.notify_all()
+
+    # ---- hooks ----
+    def post_event(self, body):
+        if not isinstance(body, dict):
+            return 400, {"error": "malformed JSON"}
+        sid, ev = body.get("session_id"), body.get("event")
+        if not isinstance(sid, str) or not sid or not isinstance(ev, str):
+            return 400, {"error": "session_id and event are required"}
+        if ev not in EVENT_TYPES:
+            return 400, {"error": "unknown event"}
+        clean = {"session_id": sid[:LIMITS["session_id"]], "event": ev}
+        for k in ("project", "host", "tool", "message"):
+            v = _clip(body.get(k), LIMITS[k])
+            if v:
+                clean[k] = v
+        err = body.get("error")
+        if isinstance(err, bool) and err:
+            clean["error"] = True
+        elif isinstance(err, str) and err:
+            clean["error"] = err[:LIMITS["message"]]
+        ts = body.get("ts")
+        ts = ts if isinstance(ts, int) and not isinstance(ts, bool) else None
+        with self.cond:
+            now = self.clock()
+            self._tick(now)
+            if ts is not None:
+                if ts < self.last_ts.get(clean["session_id"], 0):
+                    return 200, {"ok": True, "stale": True}  # overtaken by a newer event
+                self.last_ts[clean["session_id"]] = ts
+                if len(self.last_ts) > 4 * MAX_EVENTS:  # forget the oldest sessions
+                    for k in list(self.last_ts)[:MAX_EVENTS]:
+                        del self.last_ts[k]
+            self.seq += 1
+            self.events.append((self.seq, now, clean))
+            self.cond.notify_all()
+        return 200, {"ok": True}
+
+    def sessions(self):
+        """Latest event per session (for `agentdeck_hook.py check` and debugging)."""
+        with self.cond:
+            now = self.clock()
+            self._tick(now)
+            latest = {}
+            for _, t, b in self.events:
+                latest[b["session_id"]] = {"session_id": b["session_id"], "project": b.get("project"),
+                                           "host": b.get("host"), "last_event": b["event"],
+                                           "age_s": int(now - t)}
+            gone = {b["session_id"] for _, _, b in self.events if b["event"] == "SessionEnd"}
+        return 200, {"sessions": [s for k, s in latest.items() if s["last_event"] != "SessionEnd" or k not in gone]}
+
+    def create_approval(self, body):
+        if not isinstance(body, dict):
+            return 400, {"error": "malformed JSON"}
+        sid, tool = body.get("session_id"), body.get("tool")
+        if not isinstance(sid, str) or not sid or not isinstance(tool, str) or not tool:
+            return 400, {"error": "session_id and tool are required"}
+        t = body.get("timeout_s")
+        if t is not None and (not isinstance(t, int) or isinstance(t, bool)):
+            return 400, {"error": "bad timeout_s"}
+        timeout_s = DEFAULT_TIMEOUT_S if not t or t <= 0 else max(MIN_TIMEOUT_S, min(MAX_TIMEOUT_S, t))
+        req = {"session_id": sid[:LIMITS["session_id"]], "tool": tool[:LIMITS["tool"]]}
+        for k in ("project", "host", "summary", "detail"):
+            req[k] = _clip(body.get(k), LIMITS[k]) or ""
+        with self.cond:
+            now = self.clock()
+            self._tick(now)
+            if self.devices == 0:
+                return 503, {"error": "no device connected"}
+            if sum(1 for a in self.approvals.values() if a.decision == "pending") >= MAX_PENDING:
+                return 503, {"error": "too many pending approvals"}
+            aid = secrets.token_hex(16)
+            self.approvals[aid] = Approval(aid, req, now, timeout_s)
+            self.version += 1
+            self.cond.notify_all()
+        return 201, {"id": aid}
+
+    def get_approval(self, aid, wait=0):
+        wait = max(0, min(MAX_WAIT_S, int(wait or 0)))
+        with self.cond:
+            end = self.clock() + wait
+            while True:
+                now = self.clock()
+                self._tick(now)
+                a = self.approvals.get(aid)
+                if a is None:
+                    return 404, {"error": "no such approval"}
+                if a.decision != "pending" or now >= end:
+                    return 200, a.public(now)
+                self.cond.wait(timeout=min(1.0, end - now))
+
+    def cancel_approval(self, aid):
+        with self.cond:
+            now = self.clock()
+            self._tick(now)
+            a = self.approvals.get(aid)
+            if a is None:
+                return 404, {"error": "no such approval"}
+            if a.decision == "pending":
+                a.decision, a.decided = "cancelled", now
+                self.version += 1
+                self.cond.notify_all()
+            return 200, a.public(now)
+
+    # ---- device ----
+    def decide(self, aid, body):
+        """Only from the device token. First decision wins; never after expiry."""
+        if not isinstance(body, dict) or body.get("decision") not in ("allow", "deny"):
+            return 400, {"error": "decision must be allow or deny"}
+        with self.cond:
+            now = self.clock()
+            self._tick(now)
+            a = self.approvals.get(aid)
+            if a is None:
+                return 404, {"error": "no such approval"}
+            if a.decision != "pending":
+                return 409, a.public(now)
+            a.decision, a.decided = body["decision"], now
+            if a.decision == "deny":
+                a.message = _clean_line(body.get("message"), REASON_MAX) or None
+            via = body.get("via")
+            a.via = via if via in ("key", "touch") else None
+            self.version += 1
+            self.cond.notify_all()
+            return 200, a.public(now)
+
+    def stream(self, write, stop=lambda: False):
+        """Feed one device connection until write() raises or stop() is true.
+        write(obj) sends one NDJSON line."""
+        with self.cond:
+            self.devices += 1
+            self.cond.notify_all()
+        try:
+            with self.cond:
+                now = self.clock()
+                self._tick(now)
+                replay = [(s, now - t, b) for s, t, b in self.events]
+                sent_seq = self.seq
+                pending = [a.announce(now) for a in self.approvals.values() if a.decision == "pending"]
+                known = {p["id"] for p in pending}
+                version = self.version
+            write({"type": "reset"})
+            for _, age, body in replay:
+                write({"type": "event", "age_ms": int(age * 1000), "event": body})
+            for p in pending:
+                write(p)
+            last_write = self.clock()
+            while not stop():
+                out = []
+                with self.cond:
+                    if self.seq == sent_seq and self.version == version:
+                        self.cond.wait(timeout=1.0)
+                    now = self.clock()
+                    self._tick(now)
+                    for s, t, b in self.events:
+                        if s > sent_seq:
+                            out.append({"type": "event", "age_ms": int((now - t) * 1000), "event": b})
+                    sent_seq = self.seq
+                    if self.version != version:
+                        version = self.version
+                        for a in self.approvals.values():
+                            if a.decision == "pending" and a.id not in known:
+                                known.add(a.id)
+                                out.append(a.announce(now))
+                        for aid in list(known):
+                            a = self.approvals.get(aid)
+                            if a is None or a.decision != "pending":
+                                known.discard(aid)
+                                out.append({"type": "approval_closed", "id": aid,
+                                            "decision": a.decision if a else "expired"})
+                for o in out:
+                    write(o)
+                if out:
+                    last_write = self.clock()
+                elif self.clock() - last_write >= PING_EVERY_S:
+                    write({"type": "ping"})
+                    last_write = self.clock()
+        finally:
+            with self.cond:
+                self.devices -= 1
+                self.cond.notify_all()

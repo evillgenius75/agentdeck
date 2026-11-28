@@ -61,6 +61,7 @@ struct Session {
   ToolUse tools[kToolHistory];  // ring, newest at toolsHead-1
   uint8_t toolsHead;
   uint8_t toolsCount;
+  bool hub;              // v1.1: came through the relay hub (cleared on a hub reset)
 
   bool stale(uint32_t nowMs) const { return nowMs - lastEventMs >= kStaleMs; }
 };
@@ -77,6 +78,7 @@ struct Event {
   // Legacy /status: explicit state instead of an event type.
   bool hasExplicitState;
   State explicitState;
+  bool fromHub;           // v1.1: delivered by the relay hub stream
 };
 
 enum class ApplyResult : uint8_t { Ok, Removed, Full, Invalid };

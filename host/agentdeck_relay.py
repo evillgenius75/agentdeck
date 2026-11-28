@@ -17,10 +17,30 @@ with read-only tools and streams the reply back as newline-delimited JSON.
          503 if the speech service is down, 413 over 30 s, 409 while busy
   GET  /v1/health -> {"ok": true, "version": "..."}   (no auth)
 
+Hub (v1.1, see agentdeck_hub.py): the device's own API for hooks, plus a
+stream for the device, so it works on any network.
+  POST /api/v1/events, POST /api/v1/approvals, GET|DELETE /api/v1/approvals/{id}
+  GET  /api/v1/sessions                      hook or device token
+  GET  /api/v1/stream                        device token only (NDJSON)
+  POST /api/v1/approvals/{id}/decision       device token only
+  GET  /api/v1/health                        no auth
+The relay token is the device token. Hook tokens (one per machine) can post
+events and create/poll/cancel approvals, but never read the stream or decide.
+
+Tasks (v1.1, see agentdeck_tasks.py), device token only:
+  GET  /v1/projects -> {"projects": ["website", ...]}   (the allowlist)
+  POST /v1/tasks {"project","prompt"} -> 201 {"id"}     (runs claude -p there)
+  GET  /v1/tasks;  DELETE /v1/tasks/{id}                (list; stop one)
+
 Usage:
   agentdeck_relay.py init     create config + relay token if missing
   agentdeck_relay.py serve    run the server (systemd runs this)
-  agentdeck_relay.py token    print the relay token
+  agentdeck_relay.py token    print the relay token (= the device token)
+  agentdeck_relay.py add-hook NAME     create a hook token for a machine, print it
+  agentdeck_relay.py list-hooks        hook names (tokens are not shown)
+  agentdeck_relay.py revoke-hook NAME
+  agentdeck_relay.py add-project NAME PATH   allow tasks in this folder
+  agentdeck_relay.py list-projects | remove-project NAME
 
 Files (mode 600, in ~/.config/agentdeck-relay/):
   config.json  {"token", "port", "cwd", "claude"}
@@ -47,7 +67,11 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agentdeck_hub  # noqa: E402  (v1.1 hub: hooks and device meet here)
+import agentdeck_tasks  # noqa: E402  (v1.1: tasks started from the device)
+
+VERSION = "0.3.0"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
 REPLY_TIMEOUT_S = 180
@@ -274,12 +298,48 @@ def translate(event):
     return []
 
 
+def _new_token():
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    return "".join(secrets.choice(alphabet) for _ in range(32))
+
+
+def save_config(cfg):
+    d = config_dir()
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    _write_private(os.path.join(d, "config.json"), json.dumps(cfg, indent=2) + "\n")
+
+
 class Relay:
     def __init__(self, cfg):
         self.cfg = cfg
         self.state = State()
         self.limiter = RateLimiter()
         self.busy = threading.Lock()
+        self.hub = agentdeck_hub.Hub()
+        # Tasks' own hook reports to this hub with a token that lives only in
+        # memory (and the task hook config file, mode 600).
+        self.internal_hook_token = _new_token()
+        self.tasks = agentdeck_tasks.Tasks(
+            cfg, self.claude_path, lambda: dict(os.environ, **load_env_file()),
+            os.path.join(config_dir(), "task-hook.json"))
+
+    def set_hub_url(self, url):
+        self.tasks.write_hook_config(url, self.internal_hook_token)
+
+    def role(self, header):
+        """'device', 'hook' or None for an Authorization header. Every token is
+        compared (constant time) so timing doesn't reveal which kind matched."""
+        given = (header or "").encode()
+        found = None
+        if hmac.compare_digest(given, ("Bearer " + self.cfg["token"]).encode()):
+            found = "device"
+        hooks = self.cfg.get("hooks")
+        tokens = list(hooks.values()) if isinstance(hooks, dict) else []
+        for tok in tokens + [self.internal_hook_token]:
+            if isinstance(tok, str) and len(tok) >= 24 and \
+                    hmac.compare_digest(given, ("Bearer " + tok).encode()) and not found:
+                found = "hook"
+        return found
 
     def claude_path(self):
         p = os.path.expanduser(self.cfg.get("claude") or "")
@@ -353,26 +413,133 @@ def make_handler(relay):
             self.end_headers()
             self.wfile.write(data)
 
-        def authorized(self):
+        def authorized(self, roles=("device",)):
+            """True if the token has one of `roles`; otherwise answers 401/429."""
             client = self.client_key()
             if relay.limiter.blocked(client):
                 self.send_json(429)
                 return False
-            header = self.headers.get("Authorization") or ""
-            expected = "Bearer " + relay.cfg["token"]
-            if not hmac.compare_digest(header.encode(), expected.encode()):
+            if relay.role(self.headers.get("Authorization")) not in roles:
                 relay.limiter.failure(client)
                 self.send_json(401)
                 return False
             return True
 
+        def read_json(self):
+            """Body as JSON, or None after answering 400/413."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length <= 0:
+                self.send_json(400, {"error": "empty body"})
+                return None
+            if length > MAX_BODY_BYTES:
+                self.send_json(413, {"error": "body too large"})
+                return None
+            try:
+                return json.loads(self.rfile.read(length))
+            except ValueError:
+                self.send_json(400, {"error": "malformed JSON"})
+                return None
+
+        def approval_id(self, suffix=""):
+            rest = self.path.split("?")[0][len("/api/v1/approvals/"):]
+            if suffix:
+                if not rest.endswith(suffix):
+                    return None
+                rest = rest[:-len(suffix)]
+            return rest if re.match(r"^[0-9a-f]{32}$", rest) else None
+
         def do_GET(self):
-            if self.path.split("?")[0] == "/v1/health":
+            path, _, query = self.path.partition("?")
+            if path == "/v1/health":
                 return self.send_json(200, {"ok": True, "version": VERSION})
+            if path in ("/v1/projects", "/v1/tasks"):
+                if not self.authorized(("device",)):
+                    return
+                if path == "/v1/projects":
+                    return self.send_json(200, {"projects": sorted(relay.tasks.projects())})
+                return self.send_json(*relay.tasks.list())
+            if path == "/api/v1/health":
+                return self.send_json(200, {"ok": True, "version": VERSION, "hub": True,
+                                            "devices": relay.hub.devices})
+            if path == "/api/v1/sessions":
+                if self.authorized(("hook", "device")):
+                    self.send_json(*relay.hub.sessions())
+                return
+            if path == "/api/v1/stream":
+                if self.authorized(("device",)):
+                    self.hub_stream()
+                return
+            if path.startswith("/api/v1/approvals/"):
+                if not self.authorized(("hook", "device")):
+                    return
+                aid = self.approval_id()
+                if not aid:
+                    return self.send_json(404, {"error": "no such approval"})
+                m = re.search(r"(?:^|&)wait=(\d+)", query)
+                return self.send_json(*relay.hub.get_approval(aid, int(m.group(1)) if m else 0))
             self.send_json(404, {"error": "not found"})
+
+        def do_DELETE(self):
+            if self.path.startswith("/v1/tasks/"):
+                if not self.authorized(("device",)):
+                    return
+                return self.send_json(*relay.tasks.stop(self.path.split("?")[0][len("/v1/tasks/"):]))
+            if not self.path.startswith("/api/v1/approvals/"):
+                return self.send_json(404, {"error": "not found"})
+            if not self.authorized(("hook", "device")):
+                return
+            aid = self.approval_id()
+            if not aid:
+                return self.send_json(404, {"error": "no such approval"})
+            self.send_json(*relay.hub.cancel_approval(aid))
+
+        def hub_post(self, path):
+            if path.endswith("/decision"):
+                if not self.authorized(("device",)):
+                    return
+                aid = self.approval_id("/decision")
+                if not aid:
+                    return self.send_json(404, {"error": "no such approval"})
+                body = self.read_json()
+                if body is not None:
+                    self.send_json(*relay.hub.decide(aid, body))
+                return
+            if not self.authorized(("hook", "device")):
+                return
+            body = self.read_json()
+            if body is None:
+                return
+            if path == "/api/v1/events":
+                return self.send_json(*relay.hub.post_event(body))
+            if path == "/api/v1/approvals":
+                return self.send_json(*relay.hub.create_approval(body))
+            self.send_json(404, {"error": "not found"})
+
+        def hub_stream(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                relay.hub.stream(self.write_line)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass  # the device went away; it reconnects
 
         def do_POST(self):
             path = self.path.split("?")[0]
+            if path.startswith("/api/v1/"):
+                return self.hub_post(path)
+            if path == "/v1/tasks":
+                if not self.authorized(("device",)):
+                    return
+                body = self.read_json()
+                if body is not None:
+                    self.send_json(*relay.tasks.start(body))
+                return
             if path == "/v1/transcribe":
                 return self.transcribe()
             if path != "/v1/chat":
@@ -539,6 +706,7 @@ def serve(cfg):
     relay = Relay(cfg)
     server = ThreadingHTTPServer(("127.0.0.1", int(cfg.get("port", 8788))), make_handler(relay))
     server.daemon_threads = True
+    relay.set_hub_url("http://127.0.0.1:%d" % server.server_address[1])
     sys.stderr.write("agentdeck-relay %s listening on 127.0.0.1:%s\n" % (VERSION, server.server_address[1]))
     server.serve_forever()
 
@@ -552,6 +720,59 @@ def main(argv=None):
         return 0
     if cmd == "token":
         print(load_config()["token"])
+        return 0
+    if cmd in ("add-hook", "revoke-hook"):
+        if len(argv) != 2 or not re.match(r"^[A-Za-z0-9._-]{1,32}$", argv[1]):
+            print("usage: agentdeck_relay.py %s NAME   (letters, digits, . _ -)" % cmd)
+            return 2
+        cfg = load_config()
+        hooks = cfg.get("hooks") if isinstance(cfg.get("hooks"), dict) else {}
+        if cmd == "add-hook":
+            hooks[argv[1]] = _new_token()
+            cfg["hooks"] = hooks
+            save_config(cfg)
+            print(hooks[argv[1]])
+            sys.stderr.write("hook token for %r saved; restart the relay to use it\n" % argv[1])
+        else:
+            if hooks.pop(argv[1], None) is None:
+                print("no hook named %r" % argv[1])
+                return 1
+            cfg["hooks"] = hooks
+            save_config(cfg)
+            sys.stderr.write("revoked %r; restart the relay to apply\n" % argv[1])
+        return 0
+    if cmd == "add-project":
+        if len(argv) != 3 or not agentdeck_tasks.NAME_RE.match(argv[1]):
+            print("usage: agentdeck_relay.py add-project NAME PATH   (NAME: letters, digits, . _ -)")
+            return 2
+        path = os.path.realpath(os.path.expanduser(argv[2]))
+        if not os.path.isdir(path):
+            print("not a folder: %s" % path)
+            return 1
+        cfg = load_config()
+        projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
+        projects[argv[1]] = path
+        cfg["projects"] = projects
+        save_config(cfg)
+        print("tasks may now run in %s as %r (restart the relay to apply)" % (path, argv[1]))
+        return 0
+    if cmd in ("list-projects", "remove-project"):
+        cfg = load_config()
+        projects = cfg.get("projects") if isinstance(cfg.get("projects"), dict) else {}
+        if cmd == "list-projects":
+            for name in sorted(projects):
+                print("%s\t%s" % (name, projects[name]))
+            return 0
+        if len(argv) != 2 or projects.pop(argv[1], None) is None:
+            print("no project named %r" % (argv[1] if len(argv) > 1 else ""))
+            return 1
+        cfg["projects"] = projects
+        save_config(cfg)
+        return 0
+    if cmd == "list-hooks":
+        hooks = load_config().get("hooks")
+        for name in sorted(hooks if isinstance(hooks, dict) else {}):
+            print(name)
         return 0
     if cmd == "serve":
         serve(load_config())

@@ -19,6 +19,16 @@ bool cancel(const char* id);
 // `id` is no longer the front pending approval (expired or cancelled).
 bool decide(const char* id, bool allow, core::DecidedVia via);
 
+// v1.1 hub (from the hub client task): show an approval the hub announced
+// (ignored if already known), and close one the hub says is over. The
+// decision goes back to the hub from hub_client; nothing here decides.
+bool createFromHub(const core::ApprovalRequest& r, const char* hubId);
+bool closeFromHub(const char* hubId);
+
+// From the UI after a deny: attach a reason for Claude (v1.1), or close the
+// window with nullptr/"". Returns false once the window has closed.
+bool setReason(const char* id, const char* text);
+
 // From the UI task: expire overdue approvals and append resolved ones to the
 // SD decision log (FR-6.4). Call about once a second.
 void tick();

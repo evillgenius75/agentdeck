@@ -9,6 +9,7 @@
 #include "core/adpcm.h"
 #include "core/chatindex.h"
 #include "core/ota.h"
+#include "core/hub.h"
 #include <math.h>
 #include <vector>
 #include "core/config.h"
@@ -526,6 +527,183 @@ static ApprovalRequest areq(const char* sid, const char* tool = "Bash", uint32_t
   return r;
 }
 
+
+// ---- v1.1 deny with a reason ----------------------------------------------------
+static const char* polled(const Approval& a, uint32_t now) {
+  static char buf[256];
+  JsonDocument d;
+  writeApproval(a, now, d.to<JsonObject>());
+  serializeJson(d, buf, sizeof(buf));
+  return buf;
+}
+
+static void test_deny_reason_held_then_sent() {
+  ApprovalQueue q;
+  q.create(areq("s1"), "aaaa", 1000);
+  q.decide("aaaa", false, 2000);
+  const Approval* a = q.find("aaaa");
+  TEST_ASSERT_TRUE(a->reasonOpen);
+  TEST_ASSERT_EQUAL_UINT32(2000 + kReasonWindowMs, a->reasonUntilMs);
+  TEST_ASSERT_FALSE(a->answered(2500));                      // the hook still sees pending
+  TEST_ASSERT_NOT_NULL(strstr(polled(*a, 2500), "\"pending\""));
+  bool logged = false;
+  q.forEachUnlogged([&](Approval&) { logged = true; });
+  TEST_ASSERT_FALSE(logged);                                  // logged once the reason is known
+  TEST_ASSERT_TRUE(q.setReason("aaaa", "use staging", 5000));
+  TEST_ASSERT_TRUE(a->answered(5000));
+  TEST_ASSERT_EQUAL_STRING("{\"id\":\"aaaa\",\"decision\":\"deny\",\"remaining_s\":0,\"message\":\"use staging\"}",
+                           polled(*a, 5000));
+  TEST_ASSERT_FALSE(q.setReason("aaaa", "again", 5100));     // only once
+  q.forEachUnlogged([&](Approval&) { logged = true; });
+  TEST_ASSERT_TRUE(logged);
+}
+
+static void test_deny_reason_skip_and_timeout() {
+  ApprovalQueue q;
+  q.create(areq("s1"), "aaaa", 1000);
+  q.create(areq("s2"), "bbbb", 1000);
+  q.decide("aaaa", false, 2000);
+  TEST_ASSERT_TRUE(q.setReason("aaaa", nullptr, 3000));      // skipped: plain deny
+  TEST_ASSERT_TRUE(q.find("aaaa")->answered(3000));
+  TEST_ASSERT_EQUAL_STRING("{\"id\":\"aaaa\",\"decision\":\"deny\",\"remaining_s\":0}", polled(*q.find("aaaa"), 3000));
+  q.decide("bbbb", false, 4000);
+  TEST_ASSERT_TRUE(q.tick(4000 + kReasonWindowMs, [](Approval&) {}));  // window times out
+  TEST_ASSERT_FALSE(q.find("bbbb")->reasonOpen);
+  TEST_ASSERT_TRUE(q.find("bbbb")->answered(4000 + kReasonWindowMs));
+  TEST_ASSERT_FALSE(q.setReason("bbbb", "late", 4000 + kReasonWindowMs + 1));
+}
+
+static void test_deny_reason_window_ends_before_hook_gives_up() {
+  ApprovalQueue q;
+  q.create(areq("s1", "Bash", 10), "aaaa", 1000);            // expires at 11000
+  q.decide("aaaa", false, 10000);
+  TEST_ASSERT_EQUAL_UINT32(11000 + kReasonSlackMs, q.find("aaaa")->reasonUntilMs);
+}
+
+static void test_allow_has_no_reason_window() {
+  ApprovalQueue q;
+  q.create(areq("s1"), "aaaa", 1000);
+  q.decide("aaaa", true, 2000);
+  TEST_ASSERT_FALSE(q.find("aaaa")->reasonOpen);
+  TEST_ASSERT_TRUE(q.find("aaaa")->answered(2000));
+  TEST_ASSERT_FALSE(q.setReason("aaaa", "x", 2001));
+}
+
+static void test_deny_reason_truncated_utf8() {
+  ApprovalQueue q;
+  q.create(areq("s1"), "aaaa", 1000);
+  q.decide("aaaa", false, 2000);
+  char big[400];
+  for (int i = 0; i < 398; i += 2) { big[i] = (char)0xC3; big[i + 1] = (char)0xA9; }  // é x199
+  big[398] = 0;
+  q.setReason("aaaa", big, 3000);
+  size_t n = strlen(q.find("aaaa")->message);
+  TEST_ASSERT_TRUE(n <= kReasonLen - 1);
+  TEST_ASSERT_EQUAL(0, n % 2);                                // no split character
+}
+
+
+// ---- v1.1 hub stream ---------------------------------------------------------------
+static const char* kHid = "0123456789abcdef0123456789abcdef";
+
+static bool hubParse(const char* line, HubMsg& m) { return parseHubLine(line, strlen(line), m); }
+
+static void test_hub_parse_event_and_reset() {
+  HubMsg m;
+  TEST_ASSERT_TRUE(hubParse(R"({"type":"reset"})", m));
+  TEST_ASSERT_EQUAL(HubKind::Reset, m.kind);
+  TEST_ASSERT_TRUE(hubParse(R"({"type":"ping"})", m));
+  TEST_ASSERT_EQUAL(HubKind::Ping, m.kind);
+  TEST_ASSERT_TRUE(hubParse(
+      R"({"type":"event","age_ms":1500,"event":{"session_id":"s1","event":"PreToolUse","tool":"Edit","project":"web","host":"laptop"}})", m));
+  TEST_ASSERT_EQUAL(HubKind::Event, m.kind);
+  TEST_ASSERT_EQUAL_UINT32(1500, m.ageMs);
+  TEST_ASSERT_TRUE(m.ev.fromHub);
+  TEST_ASSERT_EQUAL_STRING("Edit", m.ev.tool);
+  TEST_ASSERT_EQUAL_STRING("laptop", m.ev.host);
+  // Same validation as the LAN API: device-internal and unknown events refused.
+  TEST_ASSERT_FALSE(hubParse(R"({"type":"event","event":{"session_id":"s1","event":"ApprovalCreated"}})", m));
+  TEST_ASSERT_FALSE(hubParse(R"({"type":"event","event":{"event":"Stop"}})", m));
+  TEST_ASSERT_FALSE(hubParse(R"({"type":"event"})", m));
+  TEST_ASSERT_FALSE(hubParse(R"({"type":"bogus"})", m));
+  TEST_ASSERT_FALSE(hubParse("not json", m));
+}
+
+static void test_hub_parse_approvals() {
+  HubMsg m;
+  char line[400];
+  snprintf(line, sizeof line,
+           R"({"type":"approval","id":"%s","session_id":"s1","tool":"Bash","project":"web","host":"laptop","summary":"rm -rf build","detail":"d","remaining_s":42})",
+           kHid);
+  TEST_ASSERT_TRUE(hubParse(line, m));
+  TEST_ASSERT_EQUAL(HubKind::Approval, m.kind);
+  TEST_ASSERT_EQUAL_STRING(kHid, m.hubId);
+  TEST_ASSERT_EQUAL_UINT32(42, m.req.timeoutS);
+  TEST_ASSERT_EQUAL_STRING("rm -rf build", m.req.summary);
+  snprintf(line, sizeof line, R"({"type":"approval","id":"%s","session_id":"s1","tool":"Bash","remaining_s":0})", kHid);
+  TEST_ASSERT_FALSE(hubParse(line, m));  // already over
+  TEST_ASSERT_FALSE(hubParse(R"({"type":"approval","id":"short","session_id":"s1","tool":"Bash","remaining_s":9})", m));
+  TEST_ASSERT_FALSE(hubParse(R"({"type":"approval","id":"0123456789ABCDEF0123456789ABCDEF","session_id":"s1","tool":"Bash","remaining_s":9})", m));
+  snprintf(line, sizeof line, R"({"type":"approval_closed","id":"%s","decision":"expired"})", kHid);
+  TEST_ASSERT_TRUE(hubParse(line, m));
+  TEST_ASSERT_EQUAL(HubKind::ApprovalClosed, m.kind);
+  TEST_ASSERT_EQUAL(Decision::Expired, m.closed);
+}
+
+static void test_hub_event_time_never_before_boot() {
+  TEST_ASSERT_EQUAL_UINT32(9000, hubEventTime(10000, 1000));
+  TEST_ASSERT_EQUAL_UINT32(1, hubEventTime(10000, 3600000));
+}
+
+static void test_hub_reset_keeps_lan_sessions() {
+  SessionStore st;
+  Event lan = ev("lan", EventType::UserPromptSubmit);
+  Event hub = ev("hub", EventType::UserPromptSubmit);
+  hub.fromHub = true;
+  st.apply(lan, 1000);
+  st.apply(hub, 1000);
+  TEST_ASSERT_EQUAL(2, st.count());
+  TEST_ASSERT_EQUAL(1, st.removeHub());
+  TEST_ASSERT_NOT_NULL(st.find("lan"));
+  TEST_ASSERT_NULL(st.find("hub"));
+}
+
+static void test_hub_decision_reported_once_after_reason() {
+  ApprovalQueue q;
+  Approval* a = q.create(areq("s1"), "aaaa", 1000);
+  a->hub = true;
+  strcpy(a->hubId, kHid);
+  Approval* lan = q.create(areq("s2"), "bbbb", 1000);
+  (void)lan;
+  TEST_ASSERT_NULL(q.nextUnreported(1500));            // pending
+  q.decide("aaaa", false, 2000);
+  q.find("aaaa");
+  TEST_ASSERT_NULL(q.nextUnreported(2500));            // reason window open
+  q.setReason("aaaa", "use staging", 3000);
+  Approval* r = q.nextUnreported(3000);
+  TEST_ASSERT_NOT_NULL(r);
+  char body[300];
+  r->via = (uint8_t)DecidedVia::Key;
+  TEST_ASSERT_TRUE(formatHubDecision(*r, body, sizeof body) > 0);
+  TEST_ASSERT_EQUAL_STRING(R"({"decision":"deny","message":"use staging","via":"key"})", body);
+  r->reported = true;
+  TEST_ASSERT_NULL(q.nextUnreported(3000));
+  q.decide("bbbb", true, 3500);                         // LAN approvals are never reported to the hub
+  TEST_ASSERT_NULL(q.nextUnreported(3500));
+  TEST_ASSERT_EQUAL_PTR(q.find("aaaa"), q.findHub(kHid));
+}
+
+static void test_hub_cancelled_is_not_reported() {
+  ApprovalQueue q;
+  Approval* a = q.create(areq("s1"), "aaaa", 1000);
+  a->hub = true;
+  strcpy(a->hubId, kHid);
+  q.cancel("aaaa", 2000);
+  TEST_ASSERT_NULL(q.nextUnreported(2000));
+  char body[64];
+  TEST_ASSERT_EQUAL(0, formatHubDecision(*q.find("aaaa"), body, sizeof body));
+}
+
 static void test_approval_queue_fifo_and_decide() {
   ApprovalQueue q;
   TEST_ASSERT_NOT_NULL(q.create(areq("s1"), "aaaa", 1000));
@@ -919,6 +1097,17 @@ int main() {
   RUN_TEST(test_relay_config_round_trip);
   RUN_TEST(test_relay_config_validation);
   RUN_TEST(test_approval_queue_fifo_and_decide);
+  RUN_TEST(test_hub_parse_event_and_reset);
+  RUN_TEST(test_hub_parse_approvals);
+  RUN_TEST(test_hub_event_time_never_before_boot);
+  RUN_TEST(test_hub_reset_keeps_lan_sessions);
+  RUN_TEST(test_hub_decision_reported_once_after_reason);
+  RUN_TEST(test_hub_cancelled_is_not_reported);
+  RUN_TEST(test_deny_reason_held_then_sent);
+  RUN_TEST(test_deny_reason_skip_and_timeout);
+  RUN_TEST(test_deny_reason_window_ends_before_hook_gives_up);
+  RUN_TEST(test_allow_has_no_reason_window);
+  RUN_TEST(test_deny_reason_truncated_utf8);
   RUN_TEST(test_approval_expiry_never_allows);
   RUN_TEST(test_approval_cancel_and_purge);
   RUN_TEST(test_approval_pending_limit);

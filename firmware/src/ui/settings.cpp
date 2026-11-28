@@ -26,6 +26,7 @@ enum Item : uint8_t {
   kTimezone,
   kNetworks,
   kChat,
+  kHub,
   kToken,
   kLegacy,
   kInfo,
@@ -36,7 +37,7 @@ enum Item : uint8_t {
 };
 static const char* const kItemNames[kItemCount] = {
     "Volume",        "Quiet hours", "Brightness",  "Screen timeout", "Time zone", "Wi-Fi networks",
-    "Chat server",   "Pairing token", "Legacy /status", "Device info", "Firmware",     "Reboot",    "Factory reset"};
+    "Chat server",   "Hub (any network)", "Pairing token", "Legacy /status", "Device info", "Firmware",     "Reboot",    "Factory reset"};
 
 enum class Page : uint8_t { Main, Networks, Info, Confirm };
 
@@ -270,6 +271,7 @@ static void renderMain() {
         snprintf(buf, sizeof(buf), "%.*s", (int)strcspn(h, "/:"), h);
         break;
       }
+      case kHub: v = !c.relayUrl[0] ? "Needs chat server" : c.hubEnabled ? "On" : "Off"; break;
       case kToken: v = c.token; break;
       case kLegacy: v = c.legacyStatusEnabled ? "On" : "Off"; break;
       case kInfo: v = LV_SYMBOL_RIGHT; break;
@@ -369,6 +371,10 @@ static void adjust(int dir) {
       c.legacyStatusEnabled = !c.legacyStatusEnabled;
       changed();
       break;
+    case kHub:
+      c.hubEnabled = !c.hubEnabled;
+      changed();
+      break;
     default:
       break;
   }
@@ -450,6 +456,7 @@ static void activate() {
     case kTimeout:
     case kTimezone:
     case kLegacy:
+    case kHub:
       adjust(+1);
       break;
     case kQuiet: editQuietHours(); break;
@@ -545,7 +552,7 @@ void input(int key, const Nav& nav, uint32_t now) {
       }
       if (nav.horiz) {
         bool adjustable = s_sel == kVolume || s_sel == kBrightness || s_sel == kTimeout || s_sel == kTimezone ||
-                          s_sel == kLegacy;
+                          s_sel == kLegacy || s_sel == kHub;
         if (adjustable) adjust(nav.horiz);
         else if (nav.horiz < 0) leave();
         else activate();

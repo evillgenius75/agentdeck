@@ -17,9 +17,16 @@ CLI use:  agentdeck_hook.py status --source backup --state working --text "Night
 
 Config: ~/.agentdeck/config.json (or $AGENTDECK_CONFIG), e.g.
   {"targets": [{"url": "http://agentdeck.local:8080", "token": "..."},
+               {"url": "https://server.tailnet.ts.net", "token": "...", "kind": "hub"},
                {"url": "http://pizero.local:8080", "kind": "legacy"}],
    "approval_timeout_s": 60, "skip_tools": ["AskUserQuestion", "ExitPlanMode"]}
 $AGENTDECK_URL and $AGENTDECK_TOKEN override the targets with a single device.
+
+Hub (v1.1): when a "hub" target is configured (the relay on your server; see
+agentdeck_relay.py add-hook), events and approvals go only to the hub, which
+passes them to the device wherever it is; "agentdeck" (LAN) targets are then
+skipped so nothing shows twice. Hub status events are sent from a detached
+child process, so a slow internet link never delays Claude Code.
 
 Python 3.9+, standard library only.
 """
@@ -30,12 +37,13 @@ import os
 import re
 import signal
 import socket
+import ssl
 import sys
 import threading
 import time
 import urllib.parse
 
-VERSION = "0.4.0"
+VERSION = "0.6.0"
 
 STATUS_CONNECT_S = 0.3   # HI-2
 STATUS_TOTAL_S = 1.0
@@ -47,6 +55,8 @@ MESSAGE_MAX_CHARS = 200
 DEFAULT_APPROVAL_TIMEOUT_S = 60
 MIN_APPROVAL_TIMEOUT_S = 5
 APPROVAL_GRACE_S = 5     # keep polling a little past the device-side expiry
+HUB_CONNECT_S = 4.0      # internet + TLS: slower than the LAN
+HUB_STATUS_TOTAL_S = 8.0
 DEFAULT_SKIP_TOOLS = ["AskUserQuestion", "ExitPlanMode"]  # their allow needs updatedInput
 
 STATUS_EVENTS = {
@@ -119,9 +129,12 @@ def request(target, method, path, body=None, connect_s=STATUS_CONNECT_S, total_s
     network errors or when total_s is exceeded."""
     u = urllib.parse.urlsplit(target["url"])
     host = u.hostname or ""
-    port = u.port or 80
     deadline = time.monotonic() + total_s
-    conn = http.client.HTTPConnection(host, port, timeout=connect_s)
+    if u.scheme == "https":
+        conn = http.client.HTTPSConnection(host, u.port or 443, timeout=connect_s,
+                                           context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(host, u.port or 80, timeout=connect_s)
     try:
         conn.connect()
         remaining = deadline - time.monotonic()
@@ -284,13 +297,60 @@ def status_body(event):
     return body
 
 
+def hub_targets(cfg):
+    return [t for t in cfg["targets"] if t.get("kind") == "hub" and t.get("token")]
+
+
+def send_detached(fn):
+    """Run fn in a detached child so the hook returns at once. The child drops
+    stdin/stdout/stderr, so Claude Code never waits for it. Returns True if
+    the work was handed off (False: run it here instead)."""
+    if not hasattr(os, "fork"):
+        return False
+    try:
+        pid = os.fork()
+    except OSError:
+        return False
+    if pid:
+        try:
+            os.waitpid(pid, 0)  # the first child exits right after forking again
+        except OSError:
+            pass
+        return True
+    try:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        devnull = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+        fn()
+    except Exception:
+        pass
+    os._exit(0)
+
+
 def send_status(cfg, event):
     name = event.get("hook_event_name", "")
     if name not in STATUS_EVENTS:
         return
     body = status_body(event)
+    hubs = hub_targets(cfg)
+    if hubs:
+        # Detached sends can overtake each other; the hub drops an event older
+        # than the last one it has for that session.
+        hub_body = dict(body, ts=int(time.time() * 1000))
+
+        def to_hubs():
+            run_parallel([lambda t=t: _quiet(request, t, "POST", "/api/v1/events", hub_body,
+                                             connect_s=HUB_CONNECT_S, total_s=HUB_STATUS_TOTAL_S)
+                          for t in hubs], HUB_STATUS_TOTAL_S + 1)
+        if not send_detached(to_hubs):
+            to_hubs()
     fns = []
     for t in cfg["targets"]:
+        if t.get("kind") == "hub" or (hubs and t.get("kind", "agentdeck") == "agentdeck"):
+            continue  # the hub reaches the device; don't show it twice
         if t.get("kind") == "legacy":
             state = "error" if "error" in body else LEGACY_STATE.get(name)
             if not state:
@@ -318,15 +378,18 @@ class Bridge:
     def __init__(self, target, timeout_s):
         self.target = target
         self.timeout_s = timeout_s
+        self.connect_s = HUB_CONNECT_S if target.get("kind") == "hub" else APPROVAL_CONNECT_S
         self.approval_id = None
         self.done = False
+        self.message = None  # v1.1: optional deny reason typed or spoken on the device
 
     def cancel(self):
         """Best-effort DELETE (HI-3.6), e.g. when Claude Code kills the hook."""
         if self.approval_id and not self.done:
             self.done = True
+            hub = self.target.get("kind") == "hub"
             _quiet(request, self.target, "DELETE", "/api/v1/approvals/" + self.approval_id,
-                   connect_s=0.5, total_s=1.0)
+                   connect_s=2.0 if hub else 0.5, total_s=3.0 if hub else 1.0)
 
     def decide(self, event):
         tool = str(event.get("tool_name") or "unknown")
@@ -341,7 +404,7 @@ class Bridge:
             "timeout_s": self.timeout_s,
         }
         status, resp = request(self.target, "POST", "/api/v1/approvals", body,
-                               connect_s=APPROVAL_CONNECT_S, total_s=3.0)
+                               connect_s=self.connect_s, total_s=self.connect_s + 3.0)
         if status != 201 or not isinstance(resp, dict) or not resp.get("id"):
             log_error("approval create failed: HTTP %s" % status)
             return None
@@ -354,7 +417,7 @@ class Bridge:
             try:
                 status, resp = request(self.target, "GET",
                                        "/api/v1/approvals/%s?wait=%d" % (self.approval_id, wait),
-                                       connect_s=APPROVAL_CONNECT_S, total_s=wait + 5)
+                                       connect_s=self.connect_s, total_s=wait + self.connect_s + 5)
             except Exception as e:  # transient network trouble: retry until the deadline
                 failures += 1
                 log_error("approval poll error: %r" % (e,))
@@ -367,6 +430,8 @@ class Bridge:
             decision = resp.get("decision")
             if decision in ("allow", "deny"):
                 self.done = True
+                if decision == "deny":
+                    self.message = clean_reason(resp.get("message"))
                 return decision
             if decision != "pending":  # expired / cancelled
                 self.done = True
@@ -377,10 +442,18 @@ class Bridge:
         return None
 
 
-def decision_output(decision):
+def clean_reason(text):
+    """A deny reason from the device: one line, printable, at most 200 chars."""
+    if not isinstance(text, str):
+        return None
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text[:MESSAGE_MAX_CHARS] or None
+
+
+def decision_output(decision, message=None):
     d = {"behavior": decision}
     if decision == "deny":
-        d["message"] = "Denied from AgentDeck"
+        d["message"] = "Denied from AgentDeck: " + message if message else "Denied from AgentDeck"
     return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": d}}
 
 
@@ -392,7 +465,9 @@ def handle_permission(cfg, event, out=None):
         skip = DEFAULT_SKIP_TOOLS
     if tool in skip:
         return None
-    target = next((t for t in cfg["targets"] if t.get("kind", "agentdeck") == "agentdeck" and t.get("token")), None)
+    hubs = hub_targets(cfg)
+    target = hubs[0] if hubs else next(
+        (t for t in cfg["targets"] if t.get("kind", "agentdeck") == "agentdeck" and t.get("token")), None)
     if not target:
         return None
     try:
@@ -419,7 +494,7 @@ def handle_permission(cfg, event, out=None):
         bridge.cancel()
         return None
     if decision in ("allow", "deny"):
-        return decision_output(decision)
+        return decision_output(decision, bridge.message)
     return None
 
 
@@ -447,12 +522,12 @@ def cmd_check(cfg):
     ok = True
     for t in cfg["targets"]:
         try:
-            st, health = request(t, "GET", "/api/v1/health", connect_s=1.0, total_s=3.0)
+            st, health = request(t, "GET", "/api/v1/health", connect_s=HUB_CONNECT_S, total_s=8.0)
             line = "%s: health %s" % (t["url"], st)
             if isinstance(health, dict):
                 line += " (v%s)" % health.get("version")
-            if t.get("kind", "agentdeck") == "agentdeck":
-                st2, _ = request(t, "GET", "/api/v1/sessions", connect_s=1.0, total_s=3.0)
+            if t.get("kind", "agentdeck") in ("agentdeck", "hub"):
+                st2, _ = request(t, "GET", "/api/v1/sessions", connect_s=HUB_CONNECT_S, total_s=8.0)
                 line += ", token %s" % ("ok" if st2 == 200 else "REJECTED (%s)" % st2)
                 ok = ok and st2 == 200
             print(line)
