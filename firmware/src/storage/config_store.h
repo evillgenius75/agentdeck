@@ -11,7 +11,10 @@ enum class Source { Sd, Nvs, Defaults };
 Source load(core::Config& cfg);
 
 // Save to SD (if mounted) and NVS. Returns true if at least NVS succeeded.
-bool save(const core::Config& cfg);
+// Bumps cfg.gen, then writes both copies. Returns the NVS result; lastSdOk()
+// says whether the SD copy was written too (M-3).
+bool save(core::Config& cfg);
+bool lastSdOk();
 
 const char* sourceName(Source s);
 

@@ -102,11 +102,20 @@ bool appendRolling(const char* path, const char* data, size_t len) {
     f.close();
   }
   xSemaphoreGive(board::spiMutex());
+  if (!ok) sdcard::noteIoError();  // P-1: stop retrying a dead card on every flush
   return ok;
 }
 
 void flush() {
   if (!s_buf || !s_mutex) return;
+  // Flushes come from the storage task and occasionally others (OTA, settings,
+  // console): one at a time, since they share the swap buffer.
+  static SemaphoreHandle_t flushing = xSemaphoreCreateMutex();
+  xSemaphoreTake(flushing, portMAX_DELAY);
+  struct Release {
+    SemaphoreHandle_t m;
+    ~Release() { xSemaphoreGive(m); }
+  } release{flushing};
   xSemaphoreTake(s_mutex, portMAX_DELAY);
   size_t len = s_len;
   uint32_t dropped = s_dropped;
@@ -127,19 +136,35 @@ void flush() {
 bool tailToSerial(size_t bytes) {
   flush();
   if (sdcard::status() != sdcard::Status::Ok) return false;
+  // Someone asked over USB, so they're reading: wait for the host, but never
+  // while holding the SPI bus (the display shares it).
+  Serial.setTxTimeoutMs(250);
   bool ok = false;
+  size_t pos = 0, end = 0;
   xSemaphoreTake(board::spiMutex(), portMAX_DELAY);
   if (File f = SD.open(kPath, FILE_READ)) {
-    size_t size = f.size();
-    f.seek(size > bytes ? size - bytes : 0);
-    uint8_t buf[256];
-    int n;
-    while ((n = f.read(buf, sizeof(buf))) > 0) Serial.write(buf, n);
+    end = f.size();
+    pos = end > bytes ? end - bytes : 0;
     f.close();
     ok = true;
   }
   xSemaphoreGive(board::spiMutex());
+  uint8_t buf[256];
+  while (ok && pos < end) {
+    int n = 0;
+    xSemaphoreTake(board::spiMutex(), portMAX_DELAY);
+    if (File f = SD.open(kPath, FILE_READ)) {
+      f.seek(pos);
+      n = f.read(buf, sizeof(buf));
+      f.close();
+    }
+    xSemaphoreGive(board::spiMutex());
+    if (n <= 0) break;
+    Serial.write(buf, n);
+    pos += n;
+  }
   Serial.println();
+  Serial.setTxTimeoutMs(10);
   return ok;
 }
 

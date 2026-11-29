@@ -4,7 +4,11 @@
 #include <SD.h>
 #include <esp_random.h>
 
+#include <memory>
+
+#include "../app/state.h"
 #include "../board/board.h"
+#include "logger.h"
 #include "sdcard.h"
 
 namespace config_store {
@@ -72,11 +76,23 @@ static bool writeSd(const char* json) {
 
 Source load(core::Config& cfg) {
   Source src;
-  if (readSd(cfg)) src = Source::Sd;
-  else if (readNvs(cfg)) src = Source::Nvs;
-  else {
-    core::setDefaults(cfg);
-    src = Source::Defaults;
+  std::unique_ptr<core::Config> other(new core::Config());  // boot only: heap, not stack or .bss
+  core::Config& nvs = *other;
+  bool sdOk = readSd(cfg);
+  bool nvsOk = readNvs(nvs);
+  switch (core::pickConfigCopy(sdOk, cfg.gen, nvsOk, nvs.gen)) {
+    case 1:
+      src = Source::Sd;
+      break;
+    case 2:
+      if (sdOk) logger::printf("[config] SD copy is older (gen %lu < %lu); using NVS", (unsigned long)cfg.gen,
+                               (unsigned long)nvs.gen);
+      cfg = nvs;
+      src = Source::Nvs;
+      break;
+    default:
+      core::setDefaults(cfg);
+      src = Source::Defaults;
   }
 
   bool dirty = false;
@@ -94,10 +110,16 @@ Source load(core::Config& cfg) {
   return src;
 }
 
-bool save(const core::Config& cfg) {
+static bool s_lastSdOk = true;
+bool lastSdOk() { return s_lastSdOk; }
+
+bool save(core::Config& cfg) {
+  app::bumpConfigGen();
+  cfg.gen++;
   char buf[2048];
   if (!core::serializeConfig(cfg, buf, sizeof(buf), true)) return false;
-  writeSd(buf);
+  s_lastSdOk = sdcard::status() != sdcard::Status::Ok || writeSd(buf);  // no card: nothing to fail
+  if (!s_lastSdOk) logger::printf("[config] SD copy NOT written (NVS copy is newer)");
   return writeNvs(buf);
 }
 

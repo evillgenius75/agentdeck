@@ -1205,12 +1205,7 @@ void loop() {
     lastSec = now;
     if (app::withStore([now](core::SessionStore& st) { return st.tick(now); })) s_pending = true;
     approvals::tick();
-    static uint8_t flushTick = 0;
-    if (++flushTick >= 3) {  // write buffered log lines every ~3 s
-      flushTick = 0;
-      logger::flush();
-      chatlog::flush();
-    }
+    // Log and chat-history writes happen on the storage task (P-1).
   }
   if (s_pending || sec) {
     s_pending = false;

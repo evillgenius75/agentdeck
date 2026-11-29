@@ -104,6 +104,8 @@ static void task(void*) {
   }
 }
 
+static bool s_discard = false;  // free the buffer once the recording stops
+
 bool begin() {
   Wire.beginTransmission(ES7210_ADDR);
   if (Wire.endTransmission() != 0) {
@@ -122,7 +124,7 @@ bool begin() {
 bool present() { return s_present; }
 
 bool start() {
-  if (!s_present || s_state != State::Idle) return false;
+  if (!s_present || s_state != State::Idle || s_discard) return false;
   s_buf = (uint8_t*)heap_caps_malloc(kBufBytes, MALLOC_CAP_SPIRAM);
   if (!s_buf) {
     logger::printf("[mic] no PSRAM for the recording buffer");
@@ -164,7 +166,20 @@ void release() {
   s_state = State::Idle;
 }
 
+void discard() {
+  if (s_state == State::Recording) {
+    s_stopReq = true;
+    s_discard = true;
+  } else {
+    release();
+  }
+}
+
 void poll() {
+  if (s_discard && s_state == State::Stopped) {
+    s_discard = false;
+    release();
+  }
   if (s_codecOn && s_state != State::Recording) codec(false);
 }
 

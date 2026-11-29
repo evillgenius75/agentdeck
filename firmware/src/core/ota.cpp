@@ -49,7 +49,8 @@ void OtaFlow::tick(uint32_t now) {
   }
 }
 
-bool otaHealthy(uint32_t uptimeMs, bool wifiConnected) {
+bool otaHealthy(uint32_t uptimeMs, bool wifiConnected, const OtaSelfCheck& check) {
+  if (!check.apiUp || check.loops < kOtaMinLoops || check.loopMaxMs >= kOtaMaxLoopMs) return false;
   return (wifiConnected && uptimeMs >= kOtaHealthyWifiMs) || uptimeMs >= kOtaHealthyAnyMs;
 }
 

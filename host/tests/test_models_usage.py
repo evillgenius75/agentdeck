@@ -274,3 +274,44 @@ def test_clip_utf8():
     assert tasks.clip_utf8("abé", 3) == "ab"
     assert tasks.clip_utf8("abc", 10) == "abc"
     assert tasks.clip_utf8(None, 4) == ""
+
+
+# ---- 1.4.3 audit P-3: relay socket timeout and connection cap -----------------------
+
+def test_relay_drops_stalled_clients_and_caps_connections(tmp_path, monkeypatch):
+    import socket
+    monkeypatch.setenv("AGENTDECK_RELAY_DIR", str(tmp_path / "relay"))
+    cfg = relay.load_config(create=True)
+    r = relay.Relay(cfg)
+    handler = relay.make_handler(r)
+    monkeypatch.setattr(handler, "timeout", 1)
+    srv = relay.BoundedServer(("127.0.0.1", 0), handler, max_handlers=2)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        # A body promised but never sent: the server gives up after the timeout.
+        a = socket.create_connection(("127.0.0.1", port))
+        a.sendall(b"POST /v1/chat HTTP/1.0\r\nContent-Length: 100\r\nAuthorization: Bearer " +
+                  cfg["token"].encode() + b"\r\n\r\n")
+        b = socket.create_connection(("127.0.0.1", port))
+        b.sendall(b"GET /v1/health HTTP/1.0\r\n")   # headers never finished
+        time.sleep(0.3)
+        # Both slots busy: a third connection gets 503 at once.
+        c = socket.create_connection(("127.0.0.1", port), timeout=3)
+        c.sendall(b"GET /v1/health HTTP/1.0\r\n\r\n")
+        assert c.recv(100).startswith(b"HTTP/1.0 503")
+        c.close()
+        # After the timeout the stalled ones are dropped and the slots free up.
+        a.settimeout(5)
+        b.settimeout(5)
+        a.recv(1000)
+        b.recv(1000)
+        time.sleep(0.3)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/v1/health")
+        assert conn.getresponse().status == 200
+        a.close()
+        b.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

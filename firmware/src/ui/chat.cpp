@@ -20,6 +20,8 @@ namespace ui::chat {
 
 static constexpr int kInputH = 30;
 static constexpr size_t kMaxTranscriptChars = 12 * 1024;  // oldest messages dropped first
+static constexpr uint32_t kMaxLabels = 200;               // M-4: and never more labels than this
+static constexpr size_t kReplyPiece = 4096;               // M-4: a reply is shown and saved in pieces this big
 static constexpr uint32_t kUserScrollHoldMs = 8000;       // don't auto-scroll right after a manual scroll
 
 enum class Kind : uint8_t { User, Assistant, Tool, Info, Error };
@@ -207,19 +209,25 @@ void build(lv_obj_t* scr) {
   lv_obj_add_flag(s_root, LV_OBJ_FLAG_HIDDEN);
 }
 
-static size_t transcriptChars() {
-  size_t n = 0;
-  uint32_t count = lv_obj_get_child_count(s_log);
-  for (uint32_t i = 0; i < count; i++) n += strlen(lv_label_get_text(lv_obj_get_child(s_log, i)));
-  return n;
-}
+// M-4: a running count of the transcript's characters (re-summing every label
+// on each streamed piece was O(n^2)).
+static size_t s_chars = 0;
 
 static void trim() {
-  while (lv_obj_get_child_count(s_log) > 1 && transcriptChars() > kMaxTranscriptChars) {
+  while (lv_obj_get_child_count(s_log) > 1 &&
+         (s_chars > kMaxTranscriptChars || lv_obj_get_child_count(s_log) > kMaxLabels)) {
     lv_obj_t* oldest = lv_obj_get_child(s_log, 0);
     if (oldest == s_current) break;
+    size_t n = strlen(lv_label_get_text(oldest));
+    s_chars = s_chars > n ? s_chars - n : 0;
     lv_obj_delete(oldest);
   }
+}
+
+static void clearLog() {
+  lv_obj_clean(s_log);
+  s_chars = 0;
+  s_current = nullptr;
 }
 
 static lv_obj_t* addMessage(Kind k, const char* text) {
@@ -231,6 +239,7 @@ static lv_obj_t* addMessage(Kind k, const char* text) {
   const lv_font_t* font = (k == Kind::Tool || k == Kind::Info) ? &lv_font_montserrat_12 : &lv_font_montserrat_14;
   lv_obj_t* l = wrapLabel(s_log, font, color);
   lv_label_set_text(l, text ? text : "");
+  s_chars += text ? strlen(text) : 0;
   trim();
   s_needScroll = true;
   return l;
@@ -277,8 +286,7 @@ static void whenText(uint32_t t, char* out, size_t cap) {
 
 // Show a saved conversation and make the next question continue it.
 static void loadConversation(const core::ChatEntry& e, const char* note) {
-  lv_obj_clean(s_log);
-  s_current = nullptr;
+  clearLog();
   s_reply = "";
   s_pendingUser = "";
   relay::setConversation(e.id);
@@ -662,9 +670,7 @@ static void toggleVoice() {
 
 void cancelVoice() {
   if (s_voice != Voice::Listening) return;
-  audio::mic::stop();
-  while (audio::mic::state() == audio::mic::State::Recording) delay(5);  // ends within one 20 ms frame
-  audio::mic::release();
+  audio::mic::discard();  // freed once the recording task has stopped (no busy-wait)
   setVoice(Voice::None);
   logger::printf("[voice] recording cancelled");
 }
@@ -728,8 +734,7 @@ static void sendInput() {
     saveReply();
     s_pendingUser = "";
     relay::newConversation();
-    lv_obj_clean(s_log);
-    s_current = nullptr;
+    clearLog();
     addMessage(Kind::Info, "New conversation.");
     lv_textarea_set_text(s_input, "");
     return;
@@ -834,9 +839,14 @@ void poll(uint32_t now) {
         break;
       case relay::EventKind::Text:
         if (e.text && e.text[0]) {
+          // M-4: a long reply continues in a new label every 4 KB, so trim()
+          // can drop its start, and is saved to history in 4 KB pieces.
+          if (s_current && strlen(lv_label_get_text(s_current)) >= kReplyPiece) s_current = nullptr;
           if (!s_current) s_current = addMessage(Kind::Assistant, "");
           lv_label_ins_text(s_current, LV_LABEL_POS_LAST, e.text);
+          s_chars += strlen(e.text);
           s_reply += e.text;
+          if (s_reply.length() >= kReplyPiece) saveReply();
           trim();
           s_needScroll = true;
         }
@@ -860,6 +870,10 @@ void poll(uint32_t now) {
       case relay::EventKind::Error: {
         if (reason::ownsTranscript()) {  // the deny-reason panel's recording
           reason::onTranscript(false, nullptr);
+          break;
+        }
+        if (reason::ownsOrphan()) {  // a closed panel's transcription ended
+          reason::onOrphanDone();
           break;
         }
         if (reader::waiting()) {  // v1.4.2: fetching a task's reply
@@ -945,6 +959,10 @@ void poll(uint32_t now) {
       case relay::EventKind::Transcript:
         if (reason::ownsTranscript()) {
           reason::onTranscript(true, e.text);
+          break;
+        }
+        if (reason::ownsOrphan()) {
+          reason::onOrphanDone();
           break;
         }
         audio::mic::release();

@@ -78,6 +78,11 @@ bool validRelayToken(const char* t) {
 
 static const char* const kVolumeNames[] = {"off", "low", "medium", "high"};
 
+int pickConfigCopy(bool sdOk, uint32_t sdGen, bool nvsOk, uint32_t nvsGen) {
+  if (sdOk && (!nvsOk || sdGen >= nvsGen)) return 1;
+  return nvsOk ? 2 : 0;
+}
+
 bool parseConfig(const char* json, size_t len, Config& c) {
   setDefaults(c);
   JsonDocument doc;
@@ -125,6 +130,7 @@ bool parseConfig(const char* json, size_t len, Config& c) {
   if (o["hub_enabled"].is<bool>()) c.hubEnabled = o["hub_enabled"];
   if (validModel(o["chat_model"] | "")) copyStr(c.chatModel, sizeof(c.chatModel), o["chat_model"] | "");
   if (validModel(o["task_model"] | "")) copyStr(c.taskModel, sizeof(c.taskModel), o["task_model"] | "");
+  c.gen = o["gen"].is<uint32_t>() ? o["gen"].as<uint32_t>() : 0;
 
   const char* ru = o["relay"]["url"] | "";
   const char* rt = o["relay"]["token"] | "";
@@ -163,6 +169,7 @@ size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty) {
   doc["hub_enabled"] = c.hubEnabled;
   doc["chat_model"] = c.chatModel;
   doc["task_model"] = c.taskModel;
+  doc["gen"] = c.gen;
   if (c.relayUrl[0]) {
     doc["relay"]["url"] = c.relayUrl;
     doc["relay"]["token"] = c.relayToken;

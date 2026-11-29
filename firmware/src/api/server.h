@@ -8,6 +8,8 @@ namespace api {
 constexpr uint16_t kPort = 8080;
 
 void begin();
+// The server is listening (the OTA self-check, P-8).
+bool started();
 
 // Answer finished long-polls. Call often from the UI task.
 void loop();

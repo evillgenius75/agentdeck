@@ -1200,10 +1200,16 @@ static void test_ota_flow_timeout_and_failure() {
 }
 
 static void test_ota_healthy_rule() {
-  TEST_ASSERT_FALSE(otaHealthy(29999, true));
-  TEST_ASSERT_TRUE(otaHealthy(30000, true));
-  TEST_ASSERT_FALSE(otaHealthy(89999, false));
-  TEST_ASSERT_TRUE(otaHealthy(90000, false));
+  const core::OtaSelfCheck ok{1000, 50, true};
+  TEST_ASSERT_FALSE(otaHealthy(29999, true, ok));
+  TEST_ASSERT_TRUE(otaHealthy(30000, true, ok));
+  TEST_ASSERT_FALSE(otaHealthy(89999, false, ok));
+  TEST_ASSERT_TRUE(otaHealthy(90000, false, ok));
+  // P-8: an image that boots but doesn't serve is not kept.
+  TEST_ASSERT_FALSE(otaHealthy(90000, true, core::OtaSelfCheck{1000, 50, false}));   // no API server
+  TEST_ASSERT_FALSE(otaHealthy(90000, true, core::OtaSelfCheck{199, 50, true}));     // UI loop barely ran
+  TEST_ASSERT_FALSE(otaHealthy(90000, true, core::OtaSelfCheck{1000, 5000, true}));  // a loop pass stalled
+  TEST_ASSERT_TRUE(otaHealthy(90000, true, core::OtaSelfCheck{200, 4999, true}));
 }
 
 // ---- v1.3 runners ---------------------------------------------------------------
@@ -1328,6 +1334,27 @@ static void test_reply_pages() {
   TEST_ASSERT_EQUAL((int)pages, (int)core::replyPageCount(big, 999, 100));
 }
 
+static void test_config_copy_choice() {
+  using core::pickConfigCopy;
+  TEST_ASSERT_EQUAL(1, pickConfigCopy(true, 5, true, 5));   // tie: SD (edited on a PC)
+  TEST_ASSERT_EQUAL(1, pickConfigCopy(true, 6, true, 5));
+  TEST_ASSERT_EQUAL(2, pickConfigCopy(true, 4, true, 5));   // SD write failed earlier: NVS is newer
+  TEST_ASSERT_EQUAL(1, pickConfigCopy(true, 0, false, 0));
+  TEST_ASSERT_EQUAL(2, pickConfigCopy(false, 0, true, 3));
+  TEST_ASSERT_EQUAL(0, pickConfigCopy(false, 0, false, 0));
+  // gen round-trips; older configs without it read as 0.
+  core::Config c;
+  core::setDefaults(c);
+  c.gen = 42;
+  char buf[2048];
+  TEST_ASSERT_TRUE(core::serializeConfig(c, buf, sizeof(buf), true));
+  core::Config d;
+  TEST_ASSERT_TRUE(core::parseConfig(buf, strlen(buf), d));
+  TEST_ASSERT_EQUAL_UINT32(42, d.gen);
+  TEST_ASSERT_TRUE(core::parseConfig("{}", 2, d));
+  TEST_ASSERT_EQUAL_UINT32(0, d.gen);
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -1418,5 +1445,6 @@ int main() {
   RUN_TEST(test_reply_piece_parse);
   RUN_TEST(test_reply_piece_malformed);
   RUN_TEST(test_reply_pages);
+  RUN_TEST(test_config_copy_choice);
   return UNITY_END();
 }

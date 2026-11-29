@@ -20,6 +20,9 @@ static lv_obj_t *s_root, *s_head, *s_time, *s_ta, *s_hint;
 static char s_id[core::kApprovalIdLen];
 static uint32_t s_until = 0;
 static Voice s_voice = Voice::None;
+// M-1: a transcription still uploading from the mic buffer after the panel
+// closed. The buffer is freed only when the relay reports back.
+static bool s_orphan = false;
 
 static void setVoice(Voice v) {
   s_voice = v;
@@ -30,12 +33,13 @@ static void setVoice(Voice v) {
 
 static void stopVoice() {
   if (s_voice == Voice::Listening) {
-    audio::mic::stop();
-    while (audio::mic::state() == audio::mic::State::Recording) delay(5);  // ends within one 20 ms frame
+    audio::mic::discard();  // freed once the recording task has stopped (no busy-wait)
+  } else if (s_voice == Voice::Transcribing) {
+    // The relay task is still reading the buffer: cancel, and free it when its
+    // Transcript or Error event arrives (onOrphanDone).
+    relay::cancel();
+    s_orphan = true;
   }
-  if (s_voice != Voice::None) audio::mic::release();
-  // A transcription in flight keeps running on the relay task; its result is
-  // dropped by onTranscript() because s_voice is no longer Transcribing.
   setVoice(Voice::None);
 }
 
@@ -139,6 +143,13 @@ void finishNow() {
 }
 
 bool ownsTranscript() { return active() && s_voice == Voice::Transcribing; }
+
+bool ownsOrphan() { return s_orphan; }
+
+void onOrphanDone() {
+  s_orphan = false;
+  audio::mic::release();
+}
 
 void onTranscript(bool ok, const char* text) {
   if (!ownsTranscript()) return;

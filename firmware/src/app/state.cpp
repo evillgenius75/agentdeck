@@ -1,3 +1,4 @@
+#include <atomic>
 #include "state.h"
 
 #include <esp_heap_caps.h>
@@ -35,6 +36,16 @@ bool waitChange(Change* out, uint32_t timeoutMs) {
 }
 
 core::Config& config() { return s_config; }
+static std::atomic<uint32_t> s_configGen{1};
+uint32_t configGen() { return s_configGen.load(); }
+void bumpConfigGen() { s_configGen++; }
+static std::atomic<uint32_t> s_loops{0}, s_loopMax{0};
+void noteLoop(uint32_t ms) {
+  s_loops++;
+  if (ms > s_loopMax.load()) s_loopMax = ms;
+}
+uint32_t loopCount() { return s_loops.load(); }
+uint32_t loopMaxMs() { return s_loopMax.load(); }
 
 uint32_t epochNow() {
   time_t t = time(nullptr);

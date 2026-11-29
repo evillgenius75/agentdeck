@@ -24,6 +24,12 @@ static core::ChatIndex* s_ix = nullptr;
 static bool s_ok = false;
 static char s_pendingId[core::kChatIdLen] = "";
 static String s_pending;  // lines waiting for flush()
+// P-1: append() runs on the UI task, flush() on the storage task.
+static SemaphoreHandle_t s_pendMutex = nullptr;  // created first thing in begin()
+struct PendLock {
+  PendLock() { xSemaphoreTake(s_pendMutex, portMAX_DELAY); }
+  ~PendLock() { xSemaphoreGive(s_pendMutex); }
+};
 
 struct Lock {
   Lock() { xSemaphoreTake(board::spiMutex(), portMAX_DELAY); }
@@ -33,6 +39,7 @@ struct Lock {
 static String pathFor(const char* id) { return String(kDir) + "/" + id + ".jsonl"; }
 
 void begin() {
+  if (!s_pendMutex) s_pendMutex = xSemaphoreCreateMutex();
   void* mem = heap_caps_malloc(sizeof(core::ChatIndex), MALLOC_CAP_SPIRAM);
   if (!mem) mem = malloc(sizeof(core::ChatIndex));  // no PSRAM: normal heap, so index() always works
   s_ix = new (mem) core::ChatIndex();
@@ -81,28 +88,56 @@ void touch(const char* id, const char* firstQuestion) {
 
 void append(const char* id, core::ChatKind k, const char* text) {
   if (!s_ok || !core::validChatId(id) || !text || !*text) return;
-  if (strcmp(s_pendingId, id) != 0) {
+  bool other;
+  {
+    PendLock p;
+    other = strcmp(s_pendingId, id) != 0;
+  }
+  if (other) {
     flush();
+    PendLock p;
     snprintf(s_pendingId, sizeof(s_pendingId), "%s", id);
   }
-  size_t cap = strlen(text) * 2 + 64;  // JSON escaping can grow the text
-  std::vector<char> buf(cap);
-  size_t n = core::formatChatLine(app::epochNow(), k, text, buf.data(), cap - 1);
+  // M-4: format into one reused PSRAM buffer (grown when needed) instead of a
+  // fresh vector per line. JSON escaping can grow the text up to 6x for
+  // control characters; 2x covers ordinary text and formatChatLine refuses
+  // (returns 0) rather than overflow.
+  static char* buf = nullptr;
+  static size_t cap = 0;
+  size_t want = strlen(text) * 2 + 64;
+  if (want > cap) {
+    char* nb = (char*)heap_caps_realloc(buf, want, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!nb) return;
+    buf = nb;
+    cap = want;
+  }
+  size_t n = core::formatChatLine(app::epochNow(), k, text, buf, cap - 1);
   if (!n) return;
-  s_pending.concat(buf.data(), n);
+  PendLock p;
+  s_pending.concat(buf, n);
   s_pending += '\n';
 }
 
 void flush() {
-  if (!s_ok || s_pending.isEmpty() || !s_pendingId[0]) return;
+  String out;
+  char id[core::kChatIdLen];
+  {
+    PendLock p;
+    if (!s_ok || s_pending.isEmpty() || !s_pendingId[0]) return;
+    out = std::move(s_pending);
+    s_pending = "";
+    snprintf(id, sizeof(id), "%s", s_pendingId);
+  }
+  if (sdcard::status() != sdcard::Status::Ok) return;  // card gone: drop it, don't pile up
+  bool ok = false;
   {
     Lock l;
-    if (File f = SD.open(pathFor(s_pendingId), FILE_APPEND)) {
-      f.write((const uint8_t*)s_pending.c_str(), s_pending.length());
+    if (File f = SD.open(pathFor(id), FILE_APPEND)) {
+      ok = f.write((const uint8_t*)out.c_str(), out.length()) == out.length();
       f.close();
     }
   }
-  s_pending = "";
+  if (!ok) sdcard::noteIoError();
 }
 
 bool load(const char* id, void (*cb)(core::ChatKind, const char*)) {

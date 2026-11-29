@@ -6,6 +6,8 @@
 
 #include "../board/board.h"
 
+#include "../storage/logger.h"
+
 namespace ui::port {
 
 static TDeckDisplay* s_tft = nullptr;
@@ -30,10 +32,20 @@ void begin(TDeckDisplay& tft) {
   lv_init();
   lv_tick_set_cb(tick);
   lv_display_t* disp = lv_display_create(kW, kH);
-  size_t bytes = kW * kBufLines * 2;
-  void* b1 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  void* b2 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  lv_display_set_buffers(disp, b1, b2, bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  // M-7: one buffer. flush() is synchronous, so a second one bought nothing
+  // and cost 15 KB of internal RAM. Fall back to fewer lines if short on RAM.
+  void* b1 = nullptr;
+  size_t bytes = 0;
+  for (int lines = kBufLines; lines >= 4 && !b1; lines /= 2) {
+    bytes = kW * lines * 2;
+    b1 = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  }
+  if (!b1) {
+    logger::printf("[ui] no RAM for the display buffer");
+    return;
+  }
+  if (bytes != (size_t)kW * kBufLines * 2) logger::printf("[ui] display buffer reduced to %u bytes", (unsigned)bytes);
+  lv_display_set_buffers(disp, b1, nullptr, bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
   lv_display_set_flush_cb(disp, flush);
 }
 

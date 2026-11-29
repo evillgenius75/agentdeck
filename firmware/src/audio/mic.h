@@ -30,6 +30,9 @@ const uint8_t* data();
 size_t bytes();
 size_t sampleCount();  // samples recorded (for "too short" checks)
 void release();        // back to Idle; frees the buffer
+// Stop (if recording) and free the buffer once the recording has ended,
+// without waiting: poll() finishes the job. UI task only.
+void discard();
 
 void poll();     // power the ADC down after a recording ends
 

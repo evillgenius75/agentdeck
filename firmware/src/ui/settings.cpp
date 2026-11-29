@@ -96,6 +96,7 @@ static void saveNow() {
   s_dirty = false;
   bool ok = config_store::save(cfg());
   logger::printf("[settings] saved%s", ok ? "" : " (FAILED)");
+  if (ok && !config_store::lastSdOk()) toast("Saved (SD card copy failed)");
 }
 
 void applyTimezone() {

@@ -89,9 +89,11 @@ import agentdeck_hub  # noqa: E402  (v1.1 hub: hooks and device meet here)
 import agentdeck_tasks  # noqa: E402  (v1.1: tasks started from the device)
 import agentdeck_runners  # noqa: E402  (v1.3: tasks on any of your computers)
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
+SOCKET_TIMEOUT_S = 30         # P-3: per socket read
+MAX_HANDLERS = 64             # P-3: concurrent connections
 MAX_REPORT_BYTES = 80 * 1024   # v1.4.2: a runner's final report carries the task's full reply
 REPLY_TIMEOUT_S = 180
 PING_EVERY_S = 15
@@ -453,6 +455,10 @@ def make_handler(relay):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"  # no chunked encoding: the device reads until close
         server_version = "agentdeck-relay/" + VERSION
+        # P-3: socket reads (request line, headers, body) give up after this,
+        # so a client that sends a header and stalls can't pin a thread.
+        # Streams and long-polls only write while they wait, so they're unaffected.
+        timeout = SOCKET_TIMEOUT_S
 
         def log_message(self, fmt, *args):  # never log message content, only request lines
             sys.stderr.write("%s %s\n" % (self.client_key(), fmt % args))
@@ -807,10 +813,39 @@ def make_handler(relay):
     return Handler
 
 
+class BoundedServer(ThreadingHTTPServer):
+    """P-3: at most MAX_HANDLERS connections at once; the rest get a quick 503
+    and are closed, so a flood can't exhaust the server's threads or memory."""
+    daemon_threads = True
+
+    def __init__(self, addr, handler, max_handlers=None):
+        self.slots = threading.BoundedSemaphore(max_handlers or MAX_HANDLERS)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def serve(cfg):
     relay = Relay(cfg)
-    server = ThreadingHTTPServer(("127.0.0.1", int(cfg.get("port", 8788))), make_handler(relay))
-    server.daemon_threads = True
+    server = BoundedServer(("127.0.0.1", int(cfg.get("port", 8788))), make_handler(relay))
     relay.set_hub_url("http://127.0.0.1:%d" % server.server_address[1])
     sys.stderr.write("agentdeck-relay %s listening on 127.0.0.1:%s\n" % (VERSION, server.server_address[1]))
     server.serve_forever()

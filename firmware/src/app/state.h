@@ -36,6 +36,14 @@ bool waitChange(Change* out, uint32_t timeoutMs);
 
 // Device config (loaded once at boot; mutated only from the main task).
 core::Config& config();
+// M-5: bumped whenever the config is saved, so background tasks can cache
+// what they derive from it (e.g. the hub's parsed URL).
+uint32_t configGen();
+// M-6 / P-6: loop() timing, for /health and the OTA self-check.
+void noteLoop(uint32_t ms);
+uint32_t loopCount();
+uint32_t loopMaxMs();
+void bumpConfigGen();
 
 // Monotonic time for the core module.
 inline uint32_t nowMs() { return millis(); }

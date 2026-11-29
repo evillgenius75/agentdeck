@@ -42,8 +42,17 @@ class OtaFlow {
 // A freshly installed image is kept (rollback cancelled) once it has run the
 // UI for 30 s with Wi-Fi up, or for 90 s regardless (no Wi-Fi isn't the
 // firmware's fault). Anything that crashes or hangs earlier rolls back.
+// P-8: it must also have actually served: the API server started, the UI
+// loop ran at least kOtaMinLoops times, and no loop pass took kOtaMaxLoopMs.
 constexpr uint32_t kOtaHealthyWifiMs = 30000;
 constexpr uint32_t kOtaHealthyAnyMs = 90000;
-bool otaHealthy(uint32_t uptimeMs, bool wifiConnected);
+constexpr uint32_t kOtaMinLoops = 200;
+constexpr uint32_t kOtaMaxLoopMs = 5000;
+struct OtaSelfCheck {
+  uint32_t loops;      // loop() passes since boot
+  uint32_t loopMaxMs;  // longest loop() pass
+  bool apiUp;          // the device API server is listening
+};
+bool otaHealthy(uint32_t uptimeMs, bool wifiConnected, const OtaSelfCheck& check);
 
 }  // namespace core

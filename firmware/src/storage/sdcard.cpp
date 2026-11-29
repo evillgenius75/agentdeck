@@ -10,7 +10,11 @@
 
 namespace sdcard {
 
-static Status s_status = Status::NoCard;
+static volatile Status s_status = Status::NoCard;
+
+void noteIoError() {
+  if (s_status == Status::Ok) s_status = Status::Failed;
+}
 
 struct BusLock {
   BusLock() { xSemaphoreTake(board::spiMutex(), portMAX_DELAY); }
@@ -88,6 +92,7 @@ const char* statusText(Status s) {
     case Status::NoCard: return "No SD card";
     case Status::MountFailed: return "SD mount failed";
     case Status::NotFat32: return "SD not FAT32 (exFAT?)";
+    case Status::Failed: return "SD card error";
   }
   return "?";
 }

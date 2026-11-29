@@ -32,8 +32,15 @@ struct Body {
   char data[1];
 };
 
-static void collectBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+static void collectBodyImpl(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total,
+                            bool needAuth) {
   if (index == 0) {
+    // M-8: no token, no buffer (the handler then answers 401 and counts the
+    // failure once, in authorize()).
+    if (needAuth) {
+      const AsyncWebHeader* h = req->getHeader("Authorization");
+      if (!core::bearerMatches(h ? h->value().c_str() : nullptr, app::config().token)) return;
+    }
     if (total > core::kMaxBodyBytes) {
       Body* b = (Body*)malloc(sizeof(Body));
       if (b) *b = Body{0, true, {0}};
@@ -48,9 +55,21 @@ static void collectBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, s
   }
   Body* b = (Body*)req->_tempObject;
   if (!b || b->tooBig) return;
+  if (index + len > total || total > core::kMaxBodyBytes) {  // M-8: never trust the library's bounds
+    b->tooBig = true;
+    return;
+  }
   memcpy(b->data + index, data, len);
   b->len = index + len;
   b->data[b->len] = 0;
+}
+
+static void collectBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+  collectBodyImpl(req, data, len, index, total, true);
+}
+// Legacy /status (off by default) has no token by design (PRD FR-2.4).
+static void collectLegacyBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+  collectBodyImpl(req, data, len, index, total, false);
 }
 
 static uint32_t remoteIp(AsyncWebServerRequest* req) {
@@ -443,6 +462,18 @@ static void handleOtaGet(AsyncWebServerRequest* req) {
   sendOtaState(req, 200);
 }
 
+static bool s_started = false;
+bool started() { return s_started; }
+
+// M-6: free stack (bytes never used) of each task, by name.
+static void writeStacks(JsonObject o) {
+  static const char* kTasks[] = {"loopTask", "hub", "relay", "portal", "mic", "audio", "async_tcp", "storage"};
+  for (const char* n : kTasks) {
+    TaskHandle_t h = xTaskGetHandle(n);
+    if (h) o[n] = (uint32_t)uxTaskGetStackHighWaterMark(h);
+  }
+}
+
 void writeHealth(JsonDocument& d) {
   d["version"] = AGENTDECK_VERSION;
   d["api"] = "v1";
@@ -470,6 +501,8 @@ void writeHealth(JsonDocument& d) {
   else d["time"] = nullptr;
   d["sessions"] = app::withStore([](core::SessionStore& s) { return (uint32_t)s.count(); });
   d["pending_approvals"] = app::withAll([](core::SessionStore&, core::ApprovalQueue& q) { return (uint32_t)q.pendingCount(); });
+  d["loop_max_ms"] = app::loopMaxMs();
+  writeStacks(d["stack_free"].to<JsonObject>());
 }
 
 static void handleHealth(AsyncWebServerRequest* req) {
@@ -492,13 +525,14 @@ void begin() {
   // /api/v1/sessions/<id> here, filtered by method.
   s_server.on("/api/v1/sessions", HTTP_GET, handleSessionsGet);
   s_server.on("/api/v1/sessions", HTTP_DELETE, handleSessionsDelete);
-  s_server.on("/status", HTTP_POST, handleLegacyPost, nullptr, collectBody);
+  s_server.on("/status", HTTP_POST, handleLegacyPost, nullptr, collectLegacyBody);
   s_server.on("/status", HTTP_GET, handleLegacyGet);
   s_server.onNotFound([](AsyncWebServerRequest* req) {
     s_requests++;
     sendEmpty(req, 404);
   });
   s_server.begin();
+  s_started = true;
 }
 
 }  // namespace api

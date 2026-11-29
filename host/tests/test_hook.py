@@ -316,7 +316,8 @@ def test_sigterm_sends_delete_and_no_output(env):
             time.sleep(0.05)
         time.sleep(0.2)
         p.send_signal(signal.SIGTERM)
-        out, _ = p.communicate(timeout=5)
+        out = p.stdout.read()   # not communicate(): stdin is already closed (fails on Python 3.11)
+        p.wait(timeout=5)
         assert out == b""
         assert p.returncode == 0
         assert any(r[0] == "DELETE" and r[1] == "/api/v1/approvals/abc123" for r in deck.requests)

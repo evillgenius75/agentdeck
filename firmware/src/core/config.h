@@ -40,6 +40,7 @@ struct Config {
   bool hubEnabled;  // v1.1: keep a stream open to the relay hub (needs relayUrl)
   char chatModel[kModelLen];  // v1.4: model for chat ("" = the CLI's default)
   char taskModel[kModelLen];  // v1.4: model last used for a task
+  uint32_t gen;               // M-3: bumped on every save; the newer of the SD and NVS copies wins
 };
 
 // Chat relay settings are accepted only if the URL is http(s) and the token
@@ -55,6 +56,11 @@ void setDefaults(Config& c);
 // invalid values fall back to defaults. Returns false only if the JSON itself
 // is malformed.
 bool parseConfig(const char* json, size_t len, Config& c);
+
+// M-3: which stored copy to load: 1 = SD, 2 = NVS, 0 = neither. The higher
+// gen wins, so a failed SD write can't bring back an older config (or a
+// revoked token); a tie goes to SD, so editing the card on a PC still works.
+int pickConfigCopy(bool sdOk, uint32_t sdGen, bool nvsOk, uint32_t nvsGen);
 
 // Serialise to JSON. Returns bytes written (0 if buf is too small).
 size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty = true);

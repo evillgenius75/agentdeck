@@ -27,5 +27,9 @@ void finishNow();
 // From chat::poll when this panel owns the transcription in flight.
 void onTranscript(bool ok, const char* text);
 bool ownsTranscript();
+// M-1: a closed panel's transcription is still in flight; its Transcript or
+// Error event must free the mic buffer (onOrphanDone) and nothing else.
+bool ownsOrphan();
+void onOrphanDone();
 
 }  // namespace ui::reason

@@ -92,45 +92,61 @@ static const char* httpError(int code) {
 }
 
 // Read one line (without the newline). Returns false on timeout/cancel/close.
-static bool readLine(Client& c, String& line, uint32_t start, uint32_t& lastByte) {
+struct Conn {
+  WiFiClientSecure tls;
+  WiFiClient plain;
+  Client* c = nullptr;
+  Url u;
+  uint32_t t0 = 0;
+  uint32_t lastByte = 0;
+  // M-5: reads come out of this buffer, refilled in blocks (not byte by byte).
+  uint8_t rb[512];
+  uint16_t rpos = 0, rlen = 0;
+};
+
+// Next buffered byte: -2 if none has arrived yet, -1 if the connection closed.
+static int nextByte(Conn& k) {
+  if (k.rpos < k.rlen) return k.rb[k.rpos++];
+  int a = k.c->available();
+  if (a <= 0) return k.c->connected() ? -2 : -1;
+  int n = k.c->read(k.rb, a < (int)sizeof(k.rb) ? a : (int)sizeof(k.rb));
+  if (n <= 0) return -2;
+  k.rlen = (uint16_t)n;
+  k.rpos = 1;
+  return k.rb[0];
+}
+
+static bool readLine(Conn& k, String& line) {
   line = "";
   while (true) {
     if (s_cancel) return false;
     uint32_t now = millis();
-    if (now - start > kTotalTimeoutMs || now - lastByte > kIdleTimeoutMs) return false;
-    int avail = c.available();
-    if (avail <= 0) {
-      if (!c.connected()) return line.length() > 0;  // last line without newline
+    if (now - k.t0 > kTotalTimeoutMs || now - k.lastByte > kIdleTimeoutMs) return false;
+    int ch = nextByte(k);
+    if (ch == -1) return line.length() > 0;  // last line without newline
+    if (ch == -2) {
       delay(5);
       continue;
     }
-    while (avail-- > 0) {
-      int ch = c.read();
-      if (ch < 0) break;
-      lastByte = millis();
-      if (ch == '\n') return true;
-      if (ch != '\r' && line.length() < kMaxLine) line += (char)ch;
-    }
+    k.lastByte = millis();
+    if (ch == '\n') return true;
+    if (ch != '\r' && line.length() < kMaxLine) line += (char)ch;
   }
 }
 
 // Read one byte. Returns -1 on timeout/cancel/close.
-static int readByte(Client& c, uint32_t start, uint32_t& lastByte) {
+static int readByte(Conn& k) {
   while (true) {
     if (s_cancel) return -1;
     uint32_t now = millis();
-    if (now - start > kTotalTimeoutMs || now - lastByte > kIdleTimeoutMs) return -1;
-    if (c.available() > 0) {
-      int ch = c.read();
-      if (ch >= 0) {
-        lastByte = millis();
-        return ch;
-      }
-    } else if (!c.connected()) {
-      return -1;
-    } else {
-      delay(5);
+    if (now - k.t0 > kTotalTimeoutMs || now - k.lastByte > kIdleTimeoutMs) return -1;
+    int ch = nextByte(k);
+    if (ch == -1) return -1;
+    if (ch >= 0) {
+      k.lastByte = now;
+      return ch;
     }
+    delay(5);
   }
 }
 
@@ -161,14 +177,6 @@ static void handleLine(const String& line, bool& sawDone) {
 }
 
 // Connect to the relay. On failure pushes an error event and returns null.
-struct Conn {
-  WiFiClientSecure tls;
-  WiFiClient plain;
-  Client* c = nullptr;
-  Url u;
-  uint32_t t0 = 0;
-  uint32_t lastByte = 0;
-};
 
 static bool openConn(Conn& k, const char* what) {
   auto& cfg = app::config();
@@ -223,14 +231,14 @@ static String requestHead(const Conn& k, const char* path, const char* type, con
 // caller handles that code itself (no error event).
 static bool readHead(Conn& k, bool& chunked, const char* (*onError)(int), bool* notFound = nullptr) {
   String line;
-  if (!readLine(*k.c, line, k.t0, k.lastByte)) {
+  if (!readLine(k, line)) {
     push(EventKind::Error, s_cancel ? "Stopped." : "No answer from the chat server.");
     return false;
   }
   int code = 0;
   sscanf(line.c_str(), "HTTP/%*s %d", &code);
   chunked = false;
-  while (readLine(*k.c, line, k.t0, k.lastByte) && line.length()) {
+  while (readLine(k, line) && line.length()) {
     line.toLowerCase();
     if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) chunked = true;
   }
@@ -280,8 +288,6 @@ static void runRequest(const char* message) {
     c->stop();
     return;
   }
-  uint32_t& t0 = k.t0;
-  uint32_t& lastByte = k.lastByte;
   String line;
   // The relay replies with HTTP/1.0 framing (body ends at close), but Tailscale
   // Funnel re-chunks it for HTTP/1.1 clients, so decode chunks when present.
@@ -289,7 +295,7 @@ static void runRequest(const char* message) {
   core::ChunkedDecoder dechunk;
   line = "";
   while (!sawDone) {
-    int ch = readByte(*c, t0, lastByte);
+    int ch = readByte(k);
     if (ch < 0) break;
     if (chunked) {
       ch = dechunk.feed((uint8_t)ch);
@@ -313,7 +319,7 @@ static void runRequest(const char* message) {
     if (s_cancel) push(EventKind::Error, "Stopped.");
     else push(EventKind::Error, "The connection dropped before the reply finished.");
   }
-  logger::printf("[chat] reply finished in %lu ms%s", (unsigned long)(millis() - t0), sawDone ? "" : " (incomplete)");
+  logger::printf("[chat] reply finished in %lu ms%s", (unsigned long)(millis() - k.t0), sawDone ? "" : " (incomplete)");
 }
 
 static const char* transcribeError(int code) {
@@ -355,7 +361,7 @@ static void runTranscribe(const uint8_t* audio, size_t bytes) {
   String body;
   core::ChunkedDecoder dechunk;
   while (body.length() < 8192) {
-    int ch = readByte(*c, k.t0, k.lastByte);
+    int ch = readByte(k);
     if (ch < 0) break;
     if (chunked) {
       ch = dechunk.feed((uint8_t)ch);
@@ -432,7 +438,7 @@ static bool runTaskOp(Op op, const char* arg) {
   const size_t cap = op == Op::TaskReply ? 32768 : 8192;
   if (op == Op::TaskReply) body.reserve(8192);
   while (body.length() < cap) {
-    int ch = readByte(*c, k.t0, k.lastByte);
+    int ch = readByte(k);
     if (ch < 0) break;
     if (chunked) {
       ch = dechunk.feed((uint8_t)ch);

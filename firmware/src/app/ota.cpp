@@ -3,10 +3,12 @@
 #include "../net/portal.h"
 
 #include <Arduino.h>
+#include <atomic>
 #include <MD5Builder.h>
 #include <Preferences.h>
 #include <esp_ota_ops.h>
 
+#include "../api/server.h"
 #include "../net/wifi_manager.h"
 #include "state.h"
 #include "../storage/logger.h"
@@ -35,9 +37,18 @@ static bool s_pending = false;
 static char s_rolledBack[core::kOtaVersionLen] = "";
 static char s_installed[core::kOtaVersionLen] = "";
 
+// P-5: the UI polls state()/waiting() every pass, while uploadChunk holds the
+// mutex across flash writes. Mirror both on every unlock so those reads never wait.
+static std::atomic<core::OtaState> s_stateMirror{core::OtaState::Idle};
+static std::atomic<bool> s_waitingMirror{false};
+
 struct Lock {
   Lock() { xSemaphoreTake(s_mutex, portMAX_DELAY); }
-  ~Lock() { xSemaphoreGive(s_mutex); }
+  ~Lock() {
+    s_stateMirror = s_flow.state();
+    s_waitingMirror = s_flow.waiting();
+    xSemaphoreGive(s_mutex);
+  }
 };
 
 static void logDecision(const char* version, const char* decision, core::DecidedVia via) {
@@ -150,10 +161,7 @@ void uploadAbort(const char* reason) {
   logger::printf("[ota] upload aborted: %s", reason);
 }
 
-core::OtaState state() {
-  Lock l;
-  return s_flow.state();
-}
+core::OtaState state() { return s_stateMirror.load(); }
 
 void info(char* version, size_t vlen, size_t* bytes, char* reason, size_t rlen) {
   Lock l;
@@ -162,10 +170,7 @@ void info(char* version, size_t vlen, size_t* bytes, char* reason, size_t rlen) 
   if (reason) snprintf(reason, rlen, "%s", s_flow.reason());
 }
 
-bool waiting() {
-  Lock l;
-  return s_flow.waiting();
-}
+bool waiting() { return s_waitingMirror.load(); }
 
 uint32_t waitingSinceMs() {
   Lock l;
@@ -231,7 +236,8 @@ void loop(uint32_t now) {
   }
   if (s_restartAt && (int32_t)(now - s_restartAt) >= 0) ESP.restart();
 
-  if (s_pending && core::otaHealthy(now, wifi_manager::state() == wifi_manager::State::Connected)) {
+  if (s_pending && core::otaHealthy(now, wifi_manager::state() == wifi_manager::State::Connected,
+                                    core::OtaSelfCheck{app::loopCount(), app::loopMaxMs(), api::started()})) {
     if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
       s_pending = false;
       snprintf(s_installed, sizeof(s_installed), "%s", AGENTDECK_VERSION);

@@ -53,7 +53,7 @@ struct Target {
 };
 
 // Snapshot of the settings this connection was made with.
-static bool target(Target& t) {
+static bool parseTarget(Target& t) {
   const auto& c = app::config();
   if (!c.hubEnabled || !c.relayUrl[0] || !c.relayToken[0]) return false;
   String url(c.relayUrl);
@@ -77,6 +77,22 @@ static bool target(Target& t) {
   return t.host.length() && t.port;
 }
 
+// M-5: the parsed target, rebuilt only when the config is saved (the stream
+// loop checks it every 20 ms).
+static bool target(Target& t) {
+  static uint32_t gen = 0;
+  static bool ok = false;
+  static Target cached;
+  uint32_t g = app::configGen();
+  if (g != gen) {
+    gen = g;
+    cached = Target{};
+    ok = parseTarget(cached);
+  }
+  if (ok) t = cached;
+  return ok;
+}
+
 static bool same(const Target& a, const Target& b) {
   return a.tls == b.tls && a.host == b.host && a.port == b.port && a.prefix == b.prefix && a.token == b.token;
 }
@@ -85,6 +101,24 @@ struct Conn {
   WiFiClientSecure tls;
   WiFiClient plain;
   Client* c = nullptr;
+};
+
+// M-5: block reads into a small buffer instead of one read() per byte.
+struct Reader {
+  Client* c = nullptr;
+  uint8_t buf[512];
+  uint16_t pos = 0, len = 0;
+  // Next byte: -2 if none has arrived yet, -1 if the connection closed.
+  int next() {
+    if (pos < len) return buf[pos++];
+    int a = c->available();
+    if (a <= 0) return c->connected() ? -2 : -1;
+    int n = c->read(buf, a < (int)sizeof(buf) ? a : (int)sizeof(buf));
+    if (n <= 0) return -2;
+    len = (uint16_t)n;
+    pos = 1;
+    return buf[0];
+  }
 };
 
 static bool connect(Conn& k, const Target& t) {
@@ -98,11 +132,12 @@ static bool connect(Conn& k, const Target& t) {
                : k.plain.connect(t.host.c_str(), t.port, kConnectTimeoutMs);
 }
 
-static void sendHead(Client& c, const Target& t, const char* method, const String& path, const char* body) {
+static void sendHead(Client& c, const Target& t, const char* method, const String& path, const char* body,
+                     bool keepAlive = false) {
   String req;
   req.reserve(300);
   req += String(method) + " " + t.prefix + path + " HTTP/1.1\r\nHost: " + t.host + "\r\nAuthorization: Bearer " +
-         t.token + "\r\nConnection: close\r\n";
+         t.token + (keepAlive ? "\r\nConnection: keep-alive\r\n" : "\r\nConnection: close\r\n");
   if (body) {
     req += "Content-Type: application/json\r\nContent-Length: " + String((unsigned)strlen(body)) + "\r\n\r\n";
     req += body;
@@ -112,42 +147,138 @@ static void sendHead(Client& c, const Target& t, const char* method, const Strin
   c.write((const uint8_t*)req.c_str(), req.length());
 }
 
+struct Head {
+  int code = 0;
+  bool chunked = false;
+  bool close = false;
+  long length = -1;  // Content-Length, -1 if none
+};
+
 // Status line + headers. Returns the HTTP status (0 on timeout).
-static int readHead(Client& c, bool& chunked, uint32_t timeoutMs) {
-  chunked = false;
+static int readHead(Reader& r, Head& h, uint32_t timeoutMs) {
+  h = Head{};
   uint32_t start = millis();
   String line;
-  int code = 0;
   bool first = true;
   while (millis() - start < timeoutMs) {
-    if (!c.available()) {
-      if (!c.connected()) return 0;
+    int ch = r.next();
+    if (ch == -1) return 0;
+    if (ch == -2) {
       delay(5);
       continue;
     }
-    int ch = c.read();
-    if (ch < 0) continue;
     if (ch == '\r') continue;
     if (ch != '\n') {
       if (line.length() < 512) line += (char)ch;
       continue;
     }
     if (first) {
-      sscanf(line.c_str(), "HTTP/%*s %d", &code);
+      sscanf(line.c_str(), "HTTP/%*s %d", &h.code);
       first = false;
+      if (line.startsWith("HTTP/1.0")) h.close = true;
     } else if (line.isEmpty()) {
-      return code;
+      return h.code;
     } else {
       line.toLowerCase();
-      if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) chunked = true;
+      if (line.startsWith("transfer-encoding:") && line.indexOf("chunked") >= 0) h.chunked = true;
+      if (line.startsWith("connection:") && line.indexOf("close") >= 0) h.close = true;
+      if (line.startsWith("content-length:")) h.length = line.substring(15).toInt();
     }
     line = "";
   }
   return 0;
 }
 
-// Send one finished hub decision (if any). Runs between stream reads.
-static void sendDecisions(const Target& t) {
+// Skip the body so the connection can carry the next request. False if it
+// can't be reused (unknown length, error, or timeout).
+static bool drainBody(Reader& r, const Head& h, uint32_t timeoutMs) {
+  uint32_t start = millis();
+  core::ChunkedDecoder dechunk;
+  long left = h.length;
+  if (!h.chunked && left < 0) return false;
+  while (h.chunked ? !dechunk.done() : left > 0) {
+    if (millis() - start > timeoutMs) return false;
+    int ch = r.next();
+    if (ch == -1) return false;
+    if (ch == -2) {
+      delay(5);
+      continue;
+    }
+    if (h.chunked) {
+      dechunk.feed((uint8_t)ch);
+      if (dechunk.error()) return false;
+    } else {
+      left--;
+    }
+  }
+  return true;
+}
+
+// P-2: one kept-alive connection for decisions and health reports, so a Y
+// press doesn't pay a TLS handshake each time (Funnel keeps HTTP/1.1 client
+// connections open). Hub task only.
+static constexpr uint32_t kPostIdleMs = 150000;  // covers a 120 s task approval; older: reconnect
+static Conn s_post;
+static Reader s_postReader;
+static bool s_postOpen = false;
+static uint32_t s_postUsed = 0;
+static Target s_postTarget;
+
+static void closePost() {
+  if (s_postOpen && s_post.c) s_post.c->stop();
+  s_postOpen = false;
+}
+
+static bool postUsable(const Target& t) {
+  return s_postOpen && same(t, s_postTarget) && s_post.c->connected() && millis() - s_postUsed < kPostIdleMs;
+}
+
+static bool openPost(const Target& t) {
+  closePost();
+  uint32_t t0 = millis();
+  if (!connect(s_post, t)) return false;
+  s_postOpen = true;
+  s_postTarget = t;
+  s_postUsed = millis();
+  s_postReader = Reader{};
+  s_postReader.c = s_post.c;
+  logger::printf("[hub] post connection opened in %lu ms", (unsigned long)(millis() - t0));
+  return true;
+}
+
+// An approval just arrived: have the connection ready (handshake done) by the
+// time someone presses Y.
+static bool s_warm = false;
+static void warmPost(const Target& t) {
+  if (!s_warm) return;
+  s_warm = false;
+  if (!postUsable(t)) openPost(t);
+}
+
+// POST `body` to `path`; returns the HTTP status (0 if it never answered).
+static int post(const Target& t, const String& path, const char* body) {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool reused = postUsable(t);
+    if (!reused && !openPost(t)) return 0;
+    sendHead(*s_post.c, t, "POST", path, body, true);
+    Head h;
+    int code = readHead(s_postReader, h, 15000);
+    if (code == 0) {
+      closePost();
+      if (reused) continue;  // the server had closed it: once more on a fresh one
+      return 0;
+    }
+    s_postUsed = millis();
+    if (h.close || !drainBody(s_postReader, h, 5000)) closePost();
+    return code;
+  }
+  return 0;
+}
+
+// Send finished hub decisions (if any). Runs between stream reads. Returns
+// true if it sent anything (the stream waited meanwhile).
+static bool sendDecisions(const Target& t) {
+  bool sent = false;
   while (true) {
     char hubId[core::kHubIdLen];
     char body[300];
@@ -160,18 +291,13 @@ static void sendDecisions(const Target& t) {
       n = core::formatHubDecision(*a, body, sizeof(body));
       return true;
     });
-    if (!found) return;
+    if (!found) return sent;
     if (n == 0) continue;
-    Conn k;
-    int code = 0;
-    if (connect(k, t)) {
-      sendHead(*k.c, t, "POST", String("/api/v1/approvals/") + hubId + "/decision", body);
-      bool chunked;
-      code = readHead(*k.c, chunked, 15000);
-      k.c->stop();
-    }
-    logger::printf("[hub] decision for %.8s... sent: HTTP %d", hubId, code);
+    uint32_t t0 = millis();
+    int code = post(t, String("/api/v1/approvals/") + hubId + "/decision", body);
+    logger::printf("[hub] decision for %.8s... sent in %lu ms: HTTP %d", hubId, (unsigned long)(millis() - t0), code);
     if (code != 200) s_failures++;
+    sent = true;
   }
 }
 
@@ -182,14 +308,7 @@ static void sendHealth(const Target& t) {
   api::writeHealth(d);
   String body;
   serializeJson(d, body);
-  Conn k;
-  int code = 0;
-  if (connect(k, t)) {
-    sendHead(*k.c, t, "POST", "/api/v1/device-health", body.c_str());
-    bool chunked;
-    code = readHead(*k.c, chunked, 15000);
-    k.c->stop();
-  }
+  int code = post(t, "/api/v1/device-health", body.c_str());
   if (code != 200) logger::printf("[hub] health report: HTTP %d", code);
 }
 
@@ -210,7 +329,10 @@ static void handleLine(const char* line, size_t len) {
       break;
     }
     case core::HubKind::Approval:
-      if (approvals::createFromHub(m.req, m.hubId)) logger::printf("[hub] approval %s %s", m.req.tool, m.req.summary);
+      if (approvals::createFromHub(m.req, m.hubId)) {
+        logger::printf("[hub] approval %s %s", m.req.tool, m.req.summary);
+        s_warm = true;  // P-2: open the decision connection now
+      }
       break;
     case core::HubKind::ApprovalClosed:
       approvals::closeFromHub(m.hubId);
@@ -237,8 +359,12 @@ static bool runStream(const Target& t, int& httpCode) {
     return false;
   }
   sendHead(*k.c, t, "GET", "/api/v1/stream", nullptr);
-  bool chunked = false;
-  httpCode = readHead(*k.c, chunked, kConnectTimeoutMs);
+  static Reader r;  // 512 B: off this task's stack
+  r = Reader{};
+  r.c = k.c;
+  Head head;
+  httpCode = readHead(r, head, kConnectTimeoutMs);
+  bool chunked = head.chunked;
   if (httpCode != 200) {
     k.c->stop();
     return false;
@@ -261,21 +387,24 @@ static bool runStream(const Target& t, int& httpCode) {
   while (true) {
     Target now;
     if (!target(now) || !same(now, t) || WiFi.status() != WL_CONNECTED) break;  // settings changed
-    sendDecisions(t);
+    if (sendDecisions(t)) lastByte = millis();  // P-4: the stream waited while we posted
+    if (s_warm) {
+      warmPost(t);
+      lastByte = millis();
+    }
     if ((int32_t)(millis() - nextHealth) >= 0) {
       nextHealth = millis() + kHealthEveryMs;
       sendHealth(t);
       lastByte = millis();  // the stream waited while we posted
     }
-    int avail = k.c->available();
-    if (avail <= 0) {
-      if (!k.c->connected() || millis() - lastByte > kIdleTimeoutMs) break;
+    int ch0 = r.next();
+    if (ch0 < 0) {
+      if (ch0 == -1 || millis() - lastByte > kIdleTimeoutMs) break;
       delay(20);
       continue;
     }
-    while (avail-- > 0) {
-      int ch = k.c->read();
-      if (ch < 0) break;
+    // Everything already buffered, then back to the checks above.
+    for (int ch = ch0; ch >= 0; ch = r.pos < r.len ? r.buf[r.pos++] : -1) {
       lastByte = millis();
       if (chunked) {
         ch = dechunk.feed((uint8_t)ch);
@@ -295,6 +424,7 @@ static bool runStream(const Target& t, int& httpCode) {
   }
 done:
   k.c->stop();
+  closePost();
   return true;
 }
 
@@ -328,6 +458,8 @@ static void task(void*) {
   }
 }
 
-void begin() { xTaskCreatePinnedToCore(task, "hub", 8192, nullptr, 1, nullptr, 0); }
+// M-2: 16 KB, since a decision's TLS handshake runs while the stream's TLS
+// session is open.
+void begin() { xTaskCreatePinnedToCore(task, "hub", 16384, nullptr, 1, nullptr, 0); }
 
 }  // namespace hub

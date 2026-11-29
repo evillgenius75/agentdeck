@@ -4,11 +4,15 @@
 
 namespace sdcard {
 
-enum class Status { Ok, NoCard, MountFailed, NotFat32 };
+enum class Status { Ok, NoCard, MountFailed, NotFat32, Failed };
 
 // Mount the card on the shared SPI bus. Safe to call again to retry.
 Status mount();
 Status status();
+// P-1: a read or write failed on a mounted card (removed, worn out): stop
+// using it so every flush doesn't stall the shared bus on SPI timeouts. The
+// storage task tries to mount it again later.
+void noteIoError();
 const char* statusText(Status s);
 
 // Erase the card and create a FAT32 filesystem. Only acts when the card is
