@@ -42,6 +42,8 @@ struct ApprovalRequest {
   const char* summary;
   const char* detail;
   uint32_t timeoutS;
+  uint32_t hiddenBytes;   // v1.4.4 (S-4): input bytes not shown in detail; >0 means allow is disabled
+  bool exactTimeout;      // v1.4.4 (S-6): hub remaining_s, not raised to the 5 s minimum
 };
 
 struct Approval {
@@ -53,6 +55,7 @@ struct Approval {
   char tool[kToolLen];
   char summary[kSummaryLen];
   char detail[kDetailLen];
+  uint32_t hiddenBytes;  // v1.4.4: >0: part of the request isn't shown, so it can't be allowed here
   uint32_t seq;          // creation order (oldest pending is shown first)
   uint32_t createdMs;
   uint32_t timeoutMs;
@@ -99,7 +102,8 @@ class ApprovalQueue {
   bool sessionHasPending(const char* sessionId) const;
 
   // Physical keypress on the front approval. Returns the decided approval,
-  // or nullptr if there is none or the id doesn't match the front.
+  // or nullptr if there is none or the id doesn't match the front, or if it
+  // is an allow for a request not shown in full (hiddenBytes > 0).
   Approval* decide(const char* id, bool allow, uint32_t nowMs);
 
   // Attach a deny reason while the window is open, or close it without one

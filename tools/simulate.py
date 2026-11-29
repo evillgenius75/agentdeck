@@ -19,7 +19,13 @@ import statistics
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+# v1.4.4: requests to the device are HMAC-signed (the token never crosses the
+# LAN); the helper lives in the hook so there is one implementation.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "host"))
+from agentdeck_hook import sign_request  # noqa: E402
 
 PROJECTS = ["agentdeck", "website", "infra", "ml-pipeline", "docs", "mobile-app", "billing", "search"]
 TOOLS = ["Read", "Edit", "Bash", "Grep", "Write", "WebFetch", "Glob", "Task"]
@@ -33,7 +39,8 @@ class Deck:
     def request(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method)
-        req.add_header("Authorization", "Bearer " + self.token)
+        req.add_header("Authorization", sign_request(self.token, method, urllib.parse.urlsplit(self.url + path).path,
+                                                     data or b"")[0])
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:

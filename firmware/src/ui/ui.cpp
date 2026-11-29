@@ -16,6 +16,7 @@
 #include "../board/board.h"
 #include "../board/watchdog.h"
 #include "../core/format.h"
+#include "../core/keyguard.h"
 #include "../input/input.h"
 #include "../input/touch.h"
 #include "../net/hub_client.h"
@@ -106,7 +107,14 @@ static lv_obj_t *s_oModal, *s_oBody, *s_oFoot, *s_oFill;
 static core::HoldToApprove s_oHold;
 static bool s_oShown = false;
 static uint32_t s_oShownMs = 0;
+// v1.4.4 (audit S-1): Y/N arm only after a pause in typing, and start locked
+// (a trackball click unlocks) if the user was typing when the prompt appeared.
+static core::KeyGuard s_kg;   // approval modal
+static core::KeyGuard s_okg;  // firmware prompt
+static lv_obj_t *s_mNote, *s_mYes;
 static void otaDecide(bool install, core::DecidedVia via);
+static void otaKey(bool install);
+static bool s_oNeedsHold = false;  // v1.4.4: downgrade or other project: Install needs the 1 s hold
 static lv_obj_t *s_modal, *s_mHead, *s_mTime, *s_mProject, *s_mBody, *s_mSummary, *s_mDetail, *s_mFoot;
 
 // ---- helpers ---------------------------------------------------------------
@@ -337,6 +345,8 @@ static void buildModal(lv_obj_t* scr) {
   lv_obj_set_style_pad_row(s_mBody, 6, 0);
   lv_obj_set_scroll_dir(s_mBody, LV_DIR_VER);
   lv_obj_set_scrollbar_mode(s_mBody, LV_SCROLLBAR_MODE_ACTIVE);
+  s_mNote = wrapLabel(s_mBody, &lv_font_montserrat_14, theme::kAmber);  // v1.4.4: locked / not shown in full
+  lv_obj_add_flag(s_mNote, LV_OBJ_FLAG_HIDDEN);
   s_mSummary = wrapLabel(s_mBody, &lv_font_montserrat_16, theme::kText);
   s_mDetail = wrapLabel(s_mBody, &lv_font_montserrat_12, theme::kMuted);
 
@@ -365,7 +375,10 @@ static void buildModal(lv_obj_t* scr) {
   lv_obj_t* yes = label(s_mAllow, &lv_font_montserrat_14, theme::kGreen);
   lv_label_set_text(yes, "Y  /  hold: allow");
   lv_obj_center(yes);
-  lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.press(millis()); }, LV_EVENT_PRESSED, nullptr);
+  s_mYes = yes;
+  lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) {
+    if (!s_appr.hiddenBytes) s_hold.press(millis());  // S-4: not shown in full, can't be allowed here
+  }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.release(); }, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.release(); }, LV_EVENT_PRESS_LOST, nullptr);
 
@@ -657,6 +670,7 @@ static bool refreshApproval(uint32_t now) {
   if (changed && s_apprActive) {
     reason::finishNow();  // a new approval takes the screen: send any reason typed so far
     s_modalShownMs = now;
+    s_kg.onShow(now);     // typing just before this? then its keys start locked (S-1)
     s_hold.reset(now);
     chat::cancelVoice();  // FR-10.5: approvals come first
     lv_obj_scroll_to_y(s_mBody, 0, LV_ANIM_OFF);
@@ -680,9 +694,20 @@ static void renderModal(uint32_t now) {
   setText(s_mProject, buf);
   setText(s_mSummary, s_appr.summary[0] ? s_appr.summary : "(no summary)");
   setText(s_mDetail, s_appr.detail);
-  // FR-6.1: keys are ignored for the first 500 ms; show that by dimming.
-  bool armed = now - s_modalShownMs >= core::kKeyGuardMs;
-  lv_obj_set_style_opa(s_mFoot, armed ? LV_OPA_COVER : LV_OPA_30, 0);
+  // FR-6.1 / S-1: keys arm after a pause in typing; dim the footer until then.
+  bool armed = s_kg.armed(now);
+  lv_obj_set_style_opa(s_mFoot, armed || s_kg.locked() ? LV_OPA_COVER : LV_OPA_30, 0);
+  if (s_appr.hiddenBytes) {
+    snprintf(buf, sizeof(buf), LV_SYMBOL_WARNING " %u more bytes not shown: allow it in the terminal",
+             (unsigned)s_appr.hiddenBytes);
+    setText(s_mNote, buf);
+    lv_obj_set_style_text_color(s_mNote, lv_color_hex(theme::kRed), 0);
+  } else if (s_kg.locked()) {
+    setText(s_mNote, LV_SYMBOL_KEYBOARD " Keys locked while you type: click the trackball to use Y / N");
+    lv_obj_set_style_text_color(s_mNote, lv_color_hex(theme::kAmber), 0);
+  }
+  show(s_mNote, s_appr.hiddenBytes || s_kg.locked());
+  setText(s_mYes, s_appr.hiddenBytes ? "Terminal only" : "Y  /  hold: allow");
 }
 
 static void render(uint32_t now) {
@@ -877,13 +902,22 @@ static void renderFlash(uint32_t now) {
   show(s_flash, ((s_flashUntil - now) / kFlashPeriodMs) % 2 == 0);
 }
 
-static void modalInput(int k, const input::Trackball& tb, uint32_t now) {
+static void modalInput(int k, const input::Trackball& tb, uint32_t now, bool armed) {
   int dy = tb.down - tb.up;
   if (dy) lv_obj_scroll_by_bounded(s_mBody, 0, -dy * 14, LV_ANIM_ON);
+  if (tb.pressed && s_kg.locked()) {  // the deliberate unlock (S-1)
+    s_kg.unlock();
+    logger::printf("[approval] keys unlocked\n");
+    return;
+  }
   int c = tolower(k);
   if (c != 'y' && c != 'n') return;
-  if (now - s_modalShownMs < core::kKeyGuardMs) {
-    logger::printf("[approval] %c ignored (guard)\n", c);
+  if (!armed) {
+    logger::printf("[approval] %c ignored (%s)\n", c, s_kg.locked() ? "locked" : "guard");
+    return;
+  }
+  if (c == 'y' && s_appr.hiddenBytes) {
+    toast("Not shown in full: answer it in the terminal");
     return;
   }
   decideFront(c == 'y', core::DecidedVia::Key, now);
@@ -933,6 +967,15 @@ static void otaDecide(bool install, core::DecidedVia via) {
   }
 }
 
+// Y/N on the firmware prompt (already past the key guard).
+static void otaKey(bool install) {
+  if (install && s_oNeedsHold) {
+    toast("Hold Install for 1 s to confirm this one");
+    return;
+  }
+  otaDecide(install, core::DecidedVia::Key);
+}
+
 // Every loop: show/hide the firmware prompt and advance a hold on Install.
 static void refreshOta(uint32_t now) {
   bool want = ota::waiting() && !s_apprActive;
@@ -940,12 +983,19 @@ static void refreshOta(uint32_t now) {
     char version[core::kOtaVersionLen], buf[200];
     size_t bytes = 0;
     ota::info(version, sizeof(version), &bytes, nullptr, 0);
-    snprintf(buf, sizeof(buf), "Install firmware %s (%.1f MB)?\n\nNow running %s. If the new version fails to start, the device goes back to this one.",
-             version, bytes / 1048576.0, AGENTDECK_VERSION);
+    s_oNeedsHold = ota::olderThanRunning();  // SEC-2: a downgrade needs the 1 s hold
+    if (s_oNeedsHold)
+      snprintf(buf, sizeof(buf), "OLDER firmware %s (%.1f MB) than the running %s.\n\nInstall it only if you meant to go back: hold Install for 1 s.",
+               version, bytes / 1048576.0, AGENTDECK_VERSION);
+    else
+      snprintf(buf, sizeof(buf), "Install firmware %s (%.1f MB)?\n\nSigned with your update key. Now running %s. If the new version fails to start, the device goes back to this one.",
+               version, bytes / 1048576.0, AGENTDECK_VERSION);
     lv_label_set_text(s_oBody, buf);
+    lv_obj_set_style_text_color(s_oBody, lv_color_hex(s_oNeedsHold ? theme::kRed : theme::kText), 0);
     show(s_oFoot, true);
     s_oShown = true;
     s_oShownMs = now;
+    s_okg.onShow(now);
     s_oHold.reset(now);
     show(s_oModal, true);
     s_boost = true;
@@ -997,6 +1047,8 @@ static void touchRead(lv_indev_t*, lv_indev_data_t* d) {
       wake(now);
       s_touchSwallow = true;  // until the finger lifts
       s_modalShownMs = now;   // the modal only became visible now
+      s_kg.restart(now);
+      s_okg.restart(now);
       s_hold.reset(now);
     } else if (!s_touchSwallow) {
       stopFlash();
@@ -1016,6 +1068,12 @@ static void handleInput(uint32_t now) {
   input::Trackball tb = input::readTrackball();
   bool moved = tb.up || tb.down || tb.left || tb.right;
   if (k <= 0 && !moved && !tb.pressed) return;
+  // S-1: judge this key against the guards before it counts as typing.
+  bool armedA = s_kg.armed(now), armedO = s_okg.armed(now);
+  if (k > 0) {
+    s_kg.noteKey(now);
+    s_okg.noteKey(now);
+  }
 
   stopFlash();  // any input acknowledges the flash
   // FR-7.3: the input that wakes the screen does nothing else.
@@ -1024,18 +1082,23 @@ static void handleInput(uint32_t now) {
     wake(now);
     s_vAccum = s_hAccum = 0;
     s_modalShownMs = now;  // the modal only became visible now
+    s_kg.restart(now);
+    s_okg.restart(now);
     return;
   }
   s_lastActivity = now;
   if (s_screen == core::Screen::Dim) power(now);
   if (s_apprActive) {
-    modalInput(k, tb, now);
+    modalInput(k, tb, now, armedA);
     return;
   }
-  if (s_oShown) {  // firmware prompt: only Y / N, after the 500 ms guard
+  if (s_oShown) {  // firmware prompt: only Y / N, with the same guard as approvals
+    if (tb.pressed && s_okg.locked()) {
+      s_okg.unlock();
+      return;
+    }
     int c = tolower(k);
-    if ((c == 'y' || c == 'n') && (int32_t)(now - s_oShownMs) >= (int32_t)core::kKeyGuardMs)
-      otaDecide(c == 'y', core::DecidedVia::Key);
+    if ((c == 'y' || c == 'n') && armedO) otaKey(c == 'y');
     return;
   }
 

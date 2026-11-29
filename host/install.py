@@ -207,7 +207,8 @@ def read_existing_config():
 
 
 def save_config(cfg):
-    os.makedirs(agentdeck_dir(), exist_ok=True)
+    os.makedirs(agentdeck_dir(), mode=0o700, exist_ok=True)   # SEC-9: private
+    os.chmod(agentdeck_dir(), 0o700)
     path = os.path.join(agentdeck_dir(), "config.json")
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -262,7 +263,8 @@ def remove_statusline(settings):
 
 
 def install_hook_file():
-    os.makedirs(agentdeck_dir(), exist_ok=True)
+    os.makedirs(agentdeck_dir(), mode=0o700, exist_ok=True)   # SEC-9: private
+    os.chmod(agentdeck_dir(), 0o700)
     dst = os.path.join(agentdeck_dir(), HOOK_NAME)
     shutil.copy2(os.path.join(HERE, HOOK_NAME), dst)
     os.chmod(dst, os.stat(dst).st_mode | stat.S_IXUSR)
@@ -275,7 +277,8 @@ def install_hook_file():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Install the AgentDeck hook for Claude Code.")
     ap.add_argument("--url", help="device URL (default %s)" % DEFAULT_URL)
-    ap.add_argument("--token", help="pairing token (shown on the device)")
+    ap.add_argument("--token", help="pairing token (shown on the device); '-' reads it from stdin. "
+                                    "Without it you're asked, which keeps it out of ps and shell history")
     ap.add_argument("--yes", action="store_true", help="don't ask before writing settings.json")
     ap.add_argument("--dry-run", action="store_true", help="show what would change; write nothing")
     ap.add_argument("--skip-check", action="store_true", help="don't contact the device")
@@ -311,6 +314,8 @@ def main(argv=None):
         print("The hub URL must start with https:// (the token crosses the internet).")
         return 2
     token = args.token
+    if token == "-":
+        token = sys.stdin.readline().strip()
     if not token:
         if prev.get("token") and args.yes:
             token = prev["token"]

@@ -208,7 +208,8 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 
 ### FR-6 Approvals
 
-- FR-6.1 Y approves and N denies the front approval. On the touchscreen, tapping Deny denies, and holding Allow for 1 s approves (a progress fill shows the hold; letting go early cancels). The device must ignore Y/N, Deny taps and the start of an Allow hold if the modal has been visible for under 500 ms, so a keypress or a finger already on the screen when it appears can't decide it.
+- FR-6.1 Y approves and N denies the front approval. On the touchscreen, tapping Deny denies, and holding Allow for 1 s approves (a progress fill shows the hold; letting go early cancels). The device must ignore Deny taps and the start of an Allow hold if the modal has been visible for under 500 ms, so a finger already on the screen when it appears can't decide it. Typing must never decide (v1.4.4, audit S-1): Y/N count only after 800 ms with no keypress (from the modal appearing and from every key since), and if a key was pressed in the 2 s before the modal appeared, its keys start locked until a trackball click unlocks them.
+- FR-6.1a When part of a request isn't shown on the device (`hidden_bytes` > 0: the input passed the 1 KB detail limit), the device must say how many bytes aren't shown and must not allow it (Y and the hold are disabled; deny still works). Added in v1.4.4 (audit S-4).
 - FR-6.2 Must expire an approval after its `timeout_s` (default 60 s) and report `expired`.
 - FR-6.3 Must never approve anything without a deliberate physical action: the Y key or a 1 s hold on the Allow button. A tap never approves. There is no "always allow" on the device in v1.
 - FR-6.4 Must log each decision (time, project, tool, summary, decision, and `via`: key or touch) to the SD card.

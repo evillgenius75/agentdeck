@@ -24,7 +24,13 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+# v1.4.4: requests to the device are HMAC-signed (the token never crosses the
+# LAN); the helper lives in the hook so there is one implementation.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "host"))
+from agentdeck_hook import sign_request  # noqa: E402
 
 UNIT_NAME = "agentdeck-soak.service"
 REMOTE_DIR = "~/.local/share/agentdeck-soak"
@@ -124,16 +130,20 @@ def load_hub():
 
 
 class Deck:
-    def __init__(self, url, token, timeout=5):
+    def __init__(self, url, token, timeout=5, signed=True):
         self.url = url.rstrip("/")
         self.token = token
         self.timeout = timeout
+        self.signed = signed      # the device: HMAC-signed; the hub: Bearer over TLS
 
     def request(self, method, path, body=None):
         """Returns (status, parsed_json_or_None). Raises OSError on network errors."""
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method)
-        if self.token:
+        if self.token and self.signed:
+            req.add_header("Authorization", sign_request(self.token, method, urllib.parse.urlsplit(self.url + path).path,
+                                                         data or b"")[0])
+        elif self.token:
             req.add_header("Authorization", "Bearer " + self.token)
         if data is not None:
             req.add_header("Content-Type", "application/json")
@@ -276,7 +286,7 @@ def cmd_run(args):
     log("soak starting: device %s, csv %s (token %s), events and approvals via %s" % (
         target["url"], args.csv, "set" if target["token"] else "MISSING", hub["url"] if hub else "the device"))
     Soak(Deck(target["url"], target["token"]), args.csv,
-         hub=Deck(hub["url"], hub["token"], timeout=20) if hub else None).run()
+         hub=Deck(hub["url"], hub["token"], timeout=20, signed=False) if hub else None).run()
     # With a hub, health comes from the hub too (the device may travel).
 
 

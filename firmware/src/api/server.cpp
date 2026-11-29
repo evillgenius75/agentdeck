@@ -11,6 +11,7 @@
 #include "../board/board.h"
 #include "../board/watchdog.h"
 #include "../core/api.h"
+#include "../core/lanauth.h"
 #include "../net/hub_client.h"
 #include "../net/portal.h"
 #include "../storage/sdcard.h"
@@ -19,6 +20,7 @@ namespace api {
 
 static AsyncWebServer s_server(kPort);
 static core::AuthRateLimiter s_limiter;  // only touched from the async_tcp task
+static core::NonceRing s_nonces;         // v1.4.4: replayed signed requests (async_tcp task only)
 static uint32_t s_requests = 0;
 static uint32_t s_authFailures = 0;
 
@@ -37,9 +39,10 @@ static void collectBodyImpl(AsyncWebServerRequest* req, uint8_t* data, size_t le
   if (index == 0) {
     // M-8: no token, no buffer (the handler then answers 401 and counts the
     // failure once, in authorize()).
-    if (needAuth) {
+    if (needAuth) {  // v1.4.4: a well-formed signed header (the MAC needs the body, checked later)
       const AsyncWebHeader* h = req->getHeader("Authorization");
-      if (!core::bearerMatches(h ? h->value().c_str() : nullptr, app::config().token)) return;
+      core::SignedAuth tmp;
+      if (!core::parseSignedAuth(h ? h->value().c_str() : nullptr, tmp)) return;
     }
     if (total > core::kMaxBodyBytes) {
       Body* b = (Body*)malloc(sizeof(Body));
@@ -91,25 +94,48 @@ static void sendError(AsyncWebServerRequest* req, int code, const char* msg) {
   sendJson(req, code, d);
 }
 
-// Checks the bearer token with the per-IP rate limit (NFR-7) without
-// responding: 0 = ok, else the status to send (429 or 401).
-static int checkAuth(AsyncWebServerRequest* req) {
+// v1.4.4 (SEC-6): the API isn't for phones on the sign-in pass-through.
+static bool fromSoftAp(AsyncWebServerRequest* req) {
+  if (!portal::sessionActive()) return false;
+  return req->client()->localIP() == WiFi.softAPIP();
+}
+
+// Checks the signed request (v1.4.4, audit S-3) with the per-IP rate limit
+// (NFR-7) without responding: 0 = ok, else the status to send (403, 429 or
+// 401). `body` is what the signature's body hash covers (empty for GET,
+// DELETE and the OTA image, which carries its own signature). On success
+// `nonceOut` (17 bytes, may be null) gets the request's nonce.
+static int checkAuth(AsyncWebServerRequest* req, const char* body, size_t len, char* nonceOut = nullptr) {
+  if (fromSoftAp(req)) return 403;
   uint32_t ip = remoteIp(req);
   uint32_t now = millis();
   if (s_limiter.blocked(ip, now)) return 429;
   const AsyncWebHeader* h = req->getHeader("Authorization");
-  if (!core::bearerMatches(h ? h->value().c_str() : nullptr, app::config().token)) {
+  char bodySha[65];
+  core::sha256Hex(body ? body : "", body ? len : 0, bodySha);
+  core::SignedAuth a;
+  core::AuthResult r = core::verifyRequest(app::config().token, h ? h->value().c_str() : nullptr,
+                                           req->methodToString(), req->url().c_str(), bodySha, app::epochNow(), &a);
+  if (r == core::AuthResult::Ok && s_nonces.seen(a.nonce)) r = core::AuthResult::Replay;
+  if (r != core::AuthResult::Ok) {
     s_limiter.recordFailure(ip, now);
     s_authFailures++;
     return 401;
   }
+  s_nonces.add(a.nonce);
+  if (nonceOut) memcpy(nonceOut, a.nonce, core::kNonceLen + 1);
   return 0;
 }
 
-// Like checkAuth, but sends the error (401 has an empty body, FR-2.1) and
-// returns false if the request must stop here.
-static bool authorize(AsyncWebServerRequest* req) {
-  int code = checkAuth(req);
+// Like checkAuth over the collected body (if any), but sends the error (401
+// has an empty body, FR-2.1) and returns false if the request must stop here.
+static bool authorize(AsyncWebServerRequest* req, char* nonceOut = nullptr) {
+  Body* b = (Body*)req->_tempObject;
+  if (b && b->tooBig) {
+    sendEmpty(req, 413);
+    return false;
+  }
+  int code = checkAuth(req, b ? b->data : nullptr, b ? b->len : 0, nonceOut);
   if (code) sendEmpty(req, code);
   return code == 0;
 }
@@ -174,7 +200,7 @@ static void handleEvents(AsyncWebServerRequest* req) {
 
 static void handleLegacyPost(AsyncWebServerRequest* req) {
   s_requests++;
-  if (!app::config().legacyStatusEnabled) {
+  if (!app::config().legacyStatusEnabled || fromSoftAp(req)) {
     sendEmpty(req, 404);
     return;
   }
@@ -191,7 +217,7 @@ static void handleLegacyPost(AsyncWebServerRequest* req) {
 
 static void handleLegacyGet(AsyncWebServerRequest* req) {
   s_requests++;
-  if (!app::config().legacyStatusEnabled) {
+  if (!app::config().legacyStatusEnabled || fromSoftAp(req)) {
     sendEmpty(req, 404);
     return;
   }
@@ -246,6 +272,7 @@ static constexpr size_t kMaxWaiters = 8;
 struct Waiter {
   bool used;
   char id[core::kApprovalIdLen];
+  char nonce[core::kNonceLen + 1];  // the poll's own nonce: the decision is signed over it
   uint32_t deadlineMs;
   AsyncWebServerRequestPtr req;
 };
@@ -259,10 +286,21 @@ static String idFromUrl(AsyncWebServerRequest* req, const char* prefix) {
   return req->urlDecode(url.substring(n));
 }
 
-static void sendApproval(AsyncWebServerRequest* req, const core::Approval& a) {
+// `nonce` (the poll request's): an allow/deny answer carries the device's
+// HMAC over (id, decision, nonce), which the hook requires (S-3).
+static void sendApproval(AsyncWebServerRequest* req, const core::Approval& a, const char* nonce = nullptr) {
   JsonDocument d;
   core::writeApproval(a, app::nowMs(), d.to<JsonObject>());
-  sendJson(req, 200, d);
+  String out;
+  serializeJson(d, out);
+  AsyncWebServerResponse* resp = req->beginResponse(200, "application/json", out);
+  const char* decision = d["decision"] | "";
+  if (nonce && nonce[0] && (!strcmp(decision, "allow") || !strcmp(decision, "deny"))) {
+    char sig[65];
+    core::decisionSig(app::config().token, a.id, decision, nonce, sig);
+    resp->addHeader("X-AgentDeck-Sig", sig);
+  }
+  req->send(resp);
 }
 
 // Copy of an approval's state for answering outside the store lock.
@@ -307,7 +345,8 @@ static void handleApprovalCreate(AsyncWebServerRequest* req) {
 
 static void handleApprovalGet(AsyncWebServerRequest* req) {
   s_requests++;
-  if (!authorize(req)) return;
+  char nonce[core::kNonceLen + 1] = {0};
+  if (!authorize(req, nonce)) return;
   String id = idFromUrl(req, "/api/v1/approvals/");
   core::Approval a{};
   if (id.isEmpty() || !lookupApproval(id.c_str(), &a)) {
@@ -319,7 +358,7 @@ static void handleApprovalGet(AsyncWebServerRequest* req) {
   if (wait > kMaxWaitS) wait = kMaxWaitS;
   uint32_t now = app::nowMs();
   if (a.answered(now) || wait == 0) {
-    sendApproval(req, a);
+    sendApproval(req, a, nonce);
     return;
   }
   uint32_t deadline = now + wait * 1000u;
@@ -334,11 +373,12 @@ static void handleApprovalGet(AsyncWebServerRequest* req) {
   if (w) {
     w->used = true;
     core::copyStr(w->id, sizeof(w->id), id.c_str());
+    memcpy(w->nonce, nonce, sizeof(w->nonce));
     w->deadlineMs = deadline;
     w->req = req->pause();
   }
   xSemaphoreGive(s_waitMutex);
-  if (!w) sendApproval(req, a);  // no free slot: answer now, the hook re-polls
+  if (!w) sendApproval(req, a, nonce);  // no free slot: answer now, the hook re-polls
 }
 
 static void handleApprovalDelete(AsyncWebServerRequest* req) {
@@ -361,6 +401,7 @@ void loop() {
   uint32_t now = app::nowMs();
   struct Ready {
     char id[core::kApprovalIdLen];
+    char nonce[core::kNonceLen + 1];
     AsyncWebServerRequestPtr req;
   };
   Ready ready[kMaxWaiters];
@@ -376,6 +417,7 @@ void loop() {
     bool found = lookupApproval(w.id, &a);
     if (!found || a.answered(now) || (int32_t)(now - w.deadlineMs) >= 0) {
       memcpy(ready[n].id, w.id, sizeof(w.id));
+      memcpy(ready[n].nonce, w.nonce, sizeof(w.nonce));
       ready[n].req = std::move(w.req);
       n++;
       w = Waiter{};
@@ -386,7 +428,7 @@ void loop() {
     auto req = ready[i].req.lock();
     if (!req) continue;
     core::Approval a{};
-    if (lookupApproval(ready[i].id, &a)) sendApproval(req.get(), a);
+    if (lookupApproval(ready[i].id, &a)) sendApproval(req.get(), a, ready[i].nonce);
     else sendError(req.get(), 404, "no such approval");
   }
 }
@@ -406,14 +448,15 @@ static void otaBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_
     r = (OtaReq*)calloc(1, sizeof(OtaReq));
     req->_tempObject = r;
     if (!r) return;
-    if (int a = checkAuth(req)) {
+    if (int a = checkAuth(req, nullptr, 0)) {  // the image itself is ECDSA-signed (SEC-2)
       r->code = a;
       return;
     }
     const AsyncWebHeader* v = req->getHeader("X-Firmware-Version");
     const AsyncWebHeader* m = req->getHeader("X-Firmware-MD5");
-    if (!ota::uploadStart(total, v ? v->value().c_str() : "", m ? m->value().c_str() : nullptr, r->err,
-                          sizeof(r->err))) {
+    const AsyncWebHeader* g = req->getHeader("X-Firmware-Signature");
+    if (!ota::uploadStart(total, v ? v->value().c_str() : "", m ? m->value().c_str() : nullptr,
+                          g ? g->value().c_str() : nullptr, r->err, sizeof(r->err))) {
       r->code = ota::state() == core::OtaState::Receiving || ota::state() == core::OtaState::Awaiting ? 409 : 400;
       return;
     }
@@ -440,6 +483,7 @@ static void sendOtaState(AsyncWebServerRequest* req, int code) {
   d["bytes"] = bytes;
   if (reason[0]) d["reason"] = reason;
   d["running"] = AGENTDECK_VERSION;
+  if (ota::verifying()) d["verifying"] = true;  // v1.4.4: signature check still running
   sendJson(req, code, d);
 }
 
@@ -450,9 +494,9 @@ static void handleOtaPost(AsyncWebServerRequest* req) {
     if (!authorize(req)) return;
     return sendError(req, 400, "empty body (send the image as application/octet-stream)");
   }
-  if (r->code == 401 || r->code == 429) return sendEmpty(req, r->code);
+  if (r->code == 401 || r->code == 403 || r->code == 429) return sendEmpty(req, r->code);
   if (r->code != 202) return sendError(req, r->code, r->err);
-  if (ota::state() == core::OtaState::Awaiting) return sendOtaState(req, 202);
+  if (ota::state() == core::OtaState::Awaiting || ota::verifying()) return sendOtaState(req, 202);
   sendOtaState(req, 400);  // received but rejected (MD5, invalid image, incomplete)
 }
 
@@ -505,10 +549,18 @@ void writeHealth(JsonDocument& d) {
   writeStacks(d["stack_free"].to<JsonObject>());
 }
 
+// v1.4.4 (SEC-8): without a signed request, only {ok, version, api}.
 static void handleHealth(AsyncWebServerRequest* req) {
   s_requests++;
+  if (fromSoftAp(req)) return sendEmpty(req, 403);
   JsonDocument d;
-  writeHealth(d);
+  if (req->hasHeader("Authorization") && checkAuth(req, nullptr, 0) == 0) {
+    writeHealth(d);
+  } else {
+    d["ok"] = true;
+    d["version"] = AGENTDECK_VERSION;
+    d["api"] = "v1";
+  }
   sendJson(req, 200, d);
 }
 

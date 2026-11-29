@@ -7,6 +7,11 @@
 #include <MD5Builder.h>
 #include <Preferences.h>
 #include <esp_ota_ops.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/pk.h>
+#include "../core/lanauth.h"  // core::Sha256 (software: no shared engine lock on the async_tcp task)
+
+#include "ota_pubkey.h"
 
 #include "../api/server.h"
 #include "../net/wifi_manager.h"
@@ -36,6 +41,30 @@ static uint32_t s_restartAt = 0;
 static bool s_pending = false;
 static char s_rolledBack[core::kOtaVersionLen] = "";
 static char s_installed[core::kOtaVersionLen] = "";
+// v1.4.4 (SEC-2): image signature.
+static core::Sha256* s_sha = nullptr;
+static uint8_t s_sig[96];
+static size_t s_sigLen = 0;
+static std::atomic<bool> s_older{false};
+// ECDSA verify is slow on the S3 (no ECC hardware), so it runs in its own
+// idle-priority task, never under the lock or on async_tcp / the UI task.
+static std::atomic<bool> s_verifying{false};
+static char s_signedMsg[160];
+
+// True if `sig` is the signer's ECDSA signature over `msg`.
+static bool verifySignature(const char* msg, const uint8_t* sig, size_t sigLen) {
+  if (!kOtaPublicKeyPem[0]) return false;
+  uint8_t hash[32];
+  core::Sha256 h;
+  h.update(msg, strlen(msg));
+  h.finish(hash);
+  mbedtls_pk_context pk;
+  mbedtls_pk_init(&pk);
+  bool ok = mbedtls_pk_parse_public_key(&pk, (const unsigned char*)kOtaPublicKeyPem, strlen(kOtaPublicKeyPem) + 1) == 0 &&
+            mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, sigLen) == 0;
+  mbedtls_pk_free(&pk);
+  return ok;
+}
 
 // P-5: the UI polls state()/waiting() every pass, while uploadChunk holds the
 // mutex across flash writes. Mirror both on every unlock so those reads never wait.
@@ -80,7 +109,8 @@ void begin() {
                  s_pending ? " (pending verify)" : "");
 }
 
-bool uploadStart(size_t total, const char* version, const char* md5hex, char* err, size_t errLen) {
+bool uploadStart(size_t total, const char* version, const char* md5hex, const char* sigB64, char* err,
+                 size_t errLen) {
   if (portal::sessionActive() || portal::starting()) {  // v1.2: don't switch Wi-Fi mode mid-upload
     snprintf(err, errLen, "Wi-Fi sign-in in progress on the device; try again after it.");
     return false;
@@ -88,6 +118,16 @@ bool uploadStart(size_t total, const char* version, const char* md5hex, char* er
   Lock l;
   if (!md5hex || strlen(md5hex) != 32) {
     snprintf(err, errLen, "X-Firmware-MD5 header required");
+    return false;
+  }
+  if (!kOtaPublicKeyPem[0]) {
+    snprintf(err, errLen, "this firmware has no update key built in; flash over USB");
+    return false;
+  }
+  s_sigLen = 0;
+  if (!sigB64 || mbedtls_base64_decode(s_sig, sizeof(s_sig), &s_sigLen, (const unsigned char*)sigB64,
+                                       strlen(sigB64)) != 0 || s_sigLen < 8) {
+    snprintf(err, errLen, "X-Firmware-Signature header required (sign with tools/ota.py)");
     return false;
   }
   s_target = esp_ota_get_next_update_partition(nullptr);
@@ -118,12 +158,34 @@ bool uploadStart(size_t total, const char* version, const char* md5hex, char* er
   snprintf(s_wantMd5, sizeof(s_wantMd5), "%s", md5hex);
   for (char* c = s_wantMd5; *c; c++) *c = tolower(*c);
   s_md5.begin();
+  delete s_sha;
+  s_sha = new core::Sha256();
+  s_older = false;
   s_written = 0;
   s_writeError = false;
   s_lastChunkMs = millis();
   logger::printf("[ota] receiving %s (%u bytes) into %s", s_flow.version(), (unsigned)total, s_target->label);
   return true;
 }
+
+static void verifyTask(void*) {
+  uint32_t t0 = millis();
+  bool ok = verifySignature(s_signedMsg, s_sig, s_sigLen);
+  char version[core::kOtaVersionLen];
+  {
+    Lock l;
+    s_older = ok && core::compareVersions(s_flow.version(), AGENTDECK_VERSION) < 0;
+    s_flow.uploaded(ok, ok ? nullptr : "signature doesn't match this device's update key", millis());
+    snprintf(version, sizeof(version), "%s", s_flow.version());
+  }
+  s_verifying = false;
+  if (ok) logger::printf("[ota] %s signature good (%lu ms); waiting for confirmation on the device", version,
+                         (unsigned long)(millis() - t0));
+  else logger::printf("[ota] upload of %s rejected: bad signature (%lu ms)", version, (unsigned long)(millis() - t0));
+  vTaskDelete(nullptr);
+}
+
+bool verifying() { return s_verifying.load(); }
 
 bool uploadChunk(const uint8_t* data, size_t len) {
   Lock l;
@@ -133,6 +195,7 @@ bool uploadChunk(const uint8_t* data, size_t len) {
     return false;
   }
   s_md5.add(data, len);
+  if (s_sha) s_sha->update(data, len);
   s_written += len;
   s_lastChunkMs = millis();
   return true;
@@ -146,14 +209,33 @@ void uploadFinish() {
   else if (s_written != s_flow.bytes()) why = "upload incomplete";
   s_md5.calculate();
   if (!why && strcmp(s_md5.toString().c_str(), s_wantMd5) != 0) why = "MD5 mismatch";
+  uint8_t digest[32] = {0};
+  if (s_sha) s_sha->finish(digest);
+  else if (!why) why = "no image hash";
+  delete s_sha;
+  s_sha = nullptr;
+  if (!why) {
+    char hex[65];
+    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", digest[i]);
+    if (!core::otaSignedMessage(s_flow.version(), hex, s_signedMsg, sizeof(s_signedMsg))) why = "bad version label";
+  }
   esp_err_t e = esp_ota_end(s_handle);  // validates the image (header, checksum)
   if (!why && e != ESP_OK) why = e == ESP_ERR_OTA_VALIDATE_FAILED ? "not a valid firmware image" : "esp_ota_end failed";
-  s_flow.uploaded(why == nullptr, why, millis());
-  if (why) logger::printf("[ota] upload of %s rejected: %s", s_flow.version(), why);
-  else logger::printf("[ota] %s received and verified; waiting for confirmation on the device", s_flow.version());
+  if (!why) {  // SEC-2: now check the signature, off this task (see verifyTask)
+    s_verifying = true;
+    if (xTaskCreatePinnedToCore(verifyTask, "otaverify", 8192, nullptr, tskIDLE_PRIORITY, nullptr, 1) == pdPASS) {
+      logger::printf("[ota] %s received; checking its signature", s_flow.version());
+      return;
+    }
+    s_verifying = false;
+    why = "not enough memory to check the signature";
+  }
+  s_flow.uploaded(false, why, millis());
+  logger::printf("[ota] upload of %s rejected: %s", s_flow.version(), why);
 }
 
 void uploadAbort(const char* reason) {
+  if (s_verifying) return;  // all bytes are in; the signature check decides
   Lock l;
   if (s_flow.state() != core::OtaState::Receiving) return;
   esp_ota_abort(s_handle);
@@ -171,6 +253,7 @@ void info(char* version, size_t vlen, size_t* bytes, char* reason, size_t rlen) 
 }
 
 bool waiting() { return s_waitingMirror.load(); }
+bool olderThanRunning() { return s_older.load(); }
 
 uint32_t waitingSinceMs() {
   Lock l;
@@ -227,7 +310,8 @@ void loop(uint32_t now) {
   bool stalled = false;
   {
     Lock l;
-    stalled = s_flow.state() == core::OtaState::Receiving && (int32_t)(now - s_lastChunkMs) > (int32_t)kStallMs;
+    stalled = s_flow.state() == core::OtaState::Receiving && !s_verifying &&
+              (int32_t)(now - s_lastChunkMs) > (int32_t)kStallMs;
   }
   if (stalled) uploadAbort("upload stalled");
   if (timedOut) {

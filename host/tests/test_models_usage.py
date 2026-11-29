@@ -145,7 +145,7 @@ def test_hub_usage_cleaned_and_streamed():
 def test_usage_route_roles(server):
     assert call(server, "POST", "/api/v1/usage", "H" * 32, {"host": "x", "rate_limits": LIMITS})[0] == 200
     assert call(server, "POST", "/api/v1/usage", None, {"rate_limits": LIMITS})[0] == 401
-    assert server.relay.hub.usage[1] == "x"
+    assert server.relay.hub.usage[1] == "h"      # v1.4.4: a named hook token is that machine
 
 
 def test_statusline_prints_and_sends_once_a_minute(tmp_path, monkeypatch):

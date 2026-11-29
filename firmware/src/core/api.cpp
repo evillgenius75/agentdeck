@@ -91,6 +91,8 @@ ParseStatus parseApprovalObject(JsonObjectConst o, ApprovalRequest& req) {
   req.summary = optStr(o["summary"]);
   req.detail = optStr(o["detail"]);
   req.timeoutS = clampApprovalTimeout(t.isNull() ? 0 : t.as<int64_t>());
+  int64_t hb = o["hidden_bytes"] | (int64_t)0;   // v1.4.4 (S-4)
+  req.hiddenBytes = hb <= 0 ? 0 : hb > 0x3fffffff ? 0x3fffffff : (uint32_t)hb;
   return ParseStatus::Ok;
 }
 

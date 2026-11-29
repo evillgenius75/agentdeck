@@ -45,7 +45,9 @@ Approval* ApprovalQueue::create(const ApprovalRequest& r, const char* id, uint32
   copyStr(slot->detail, sizeof(slot->detail), r.detail ? r.detail : "");
   slot->seq = nextSeq_++;
   slot->createdMs = nowMs;
-  slot->timeoutMs = clampApprovalTimeout(r.timeoutS) * 1000u;
+  slot->hiddenBytes = r.hiddenBytes;
+  if (r.exactTimeout && r.timeoutS >= 1 && r.timeoutS <= kMaxApprovalTimeoutS) slot->timeoutMs = r.timeoutS * 1000u;
+  else slot->timeoutMs = clampApprovalTimeout(r.timeoutS) * 1000u;
   slot->decision = Decision::Pending;
   version_++;
   return slot;
@@ -94,6 +96,7 @@ bool ApprovalQueue::sessionHasPending(const char* sessionId) const {
 Approval* ApprovalQueue::decide(const char* id, bool allow, uint32_t nowMs) {
   const Approval* f = front();
   if (!f || strcmp(f->id, id) != 0) return nullptr;
+  if (allow && f->hiddenBytes) return nullptr;  // S-4: never allow what wasn't shown
   Approval* a = const_cast<Approval*>(f);
   a->decision = allow ? Decision::Allow : Decision::Deny;
   a->decidedMs = nowMs;

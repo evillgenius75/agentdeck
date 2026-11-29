@@ -85,7 +85,8 @@ def test_task_runs_in_project_with_hub_hook(server):
     assert c["project"] == "web"                             # card named after the project
     argv = c["argv"]
     assert argv[argv.index("--permission-mode") + 1] == "manual"
-    assert argv[argv.index("--setting-sources") + 1] == "project,local"
+    assert argv[argv.index("--setting-sources") + 1] == ""   # S-2: no repo allow rules or hooks
+    assert "--strict-mcp-config" in argv
     assert argv[argv.index("--session-id") + 1] == body["id"]
     assert argv[-2:] == ["--", "add a test for X"]
     assert not any("dangerously" in a or "bypassPermissions" in a for a in argv)

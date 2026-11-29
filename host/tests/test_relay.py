@@ -96,13 +96,16 @@ def test_stream_new_conversation(server):
     call = calls(server)[0]
     argv = call["argv"]
     assert argv[argv.index("--session-id") + 1] == conv
-    assert argv[argv.index("--tools") + 1] == relay.READ_ONLY_TOOLS
+    assert argv[argv.index("--tools") + 1] == "WebSearch"          # SEC-3: no file tools, no WebFetch
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
-    assert argv[argv.index("--allowedTools") + 1] == relay.READ_ONLY_TOOLS
+    assert argv[argv.index("--allowedTools") + 1] == "WebSearch"
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in argv
     assert argv[-2:] == ["--", "hi"]                   # message can't be read as an option
     assert call["token"] == "sk-test-123"            # env file loaded, quotes stripped
     assert call["agentdeck_disable"] == "1"             # device chats stay off the device
-    assert call["cwd"] == str(server.dir)
+    assert call["cwd"] == str(server.dir / "chat")          # an empty folder, not ~
+    assert os.listdir(server.dir / "chat") == []
 
 
 def test_resume_known_conversation(server):
@@ -126,10 +129,33 @@ def test_auth_and_rate_limit(server):
     for _ in range(relay.FAIL_LIMIT):
         assert post(server, {"message": "x"}, token="wrong")[0] == 401
     assert post(server, {"message": "x"}, token="wrong")[0] == 429
-    assert post(server, {"message": "x"})[0] == 429   # locked out even with the right token
+    # SEC-5: the right token is never locked out (failures can't deny service).
+    assert post(server, {"conversation": None, "message": "x"})[0] == 200
     # Another client (per X-Forwarded-For) is unaffected.
-    assert post(server, {"conversation": None, "message": "x"}, headers={"X-Forwarded-For": "9.9.9.9"})[0] == 200
+    assert post(server, {"message": "x"}, token="wrong", headers={"X-Forwarded-For": "9.9.9.9"})[0] == 401
     assert calls(server) and len(calls(server)) == 1
+
+
+def test_forwarded_for_uses_the_proxy_entry(server):
+    """SEC-5: a client can't dodge the limit with a forged left-most entry."""
+    for i in range(relay.FAIL_LIMIT):
+        assert post(server, {"message": "x"}, token="wrong",
+                    headers={"X-Forwarded-For": "10.0.0.%d, 5.5.5.5" % i})[0] == 401
+    assert post(server, {"message": "x"}, token="wrong", headers={"X-Forwarded-For": "1.2.3.4, 5.5.5.5"})[0] == 429
+
+
+def test_tokens_reload_when_config_changes(server):
+    """SEC-4: a revoked hook token stops working without a restart."""
+    cfg = relay.load_config()
+    cfg["hooks"] = {"temp": "T" * 32}
+    relay.save_config(cfg)
+    server.relay.cfg_checked = 0
+    assert server.relay.identify("Bearer " + "T" * 32) == ("hook", "temp")
+    cfg["hooks"] = {}
+    relay.save_config(cfg)
+    os.utime(os.path.join(relay.config_dir(), "config.json"), (time.time() + 5, time.time() + 5))
+    server.relay.cfg_checked = 0
+    assert server.relay.identify("Bearer " + "T" * 32) == (None, None)
 
 
 def test_401_has_empty_body(server):
@@ -306,8 +332,8 @@ def test_transcribe_auth_and_rate_limit(server, fake_stt):
     assert transcribe(server, b"\0\0" * 10, token="wrong") == (401, None)
     for _ in range(relay.FAIL_LIMIT - 1):
         assert transcribe(server, b"\0\0", token="wrong")[0] == 401
-    assert transcribe(server, b"\0\0")[0] == 429      # shares the limiter with /v1/chat
-    assert post(server, {"conversation": None, "message": "x"})[0] == 429
+    assert transcribe(server, b"\0\0", token="wrong")[0] == 429      # shares the limiter with /v1/chat
+    assert post(server, {"message": "x"}, token="wrong")[0] == 429
     assert fake_stt.requests == []
 
 

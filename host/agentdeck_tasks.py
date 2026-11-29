@@ -7,9 +7,11 @@ needs permission goes through the AgentDeck hook to the local hub and on to the
 device, where only Y or a 1 s hold allows it. No answer means denied (claude -p
 has no terminal to fall back to). --dangerously-skip-permissions is never used.
 
-The task runs with only project/local settings plus the relay's own hook
-settings (--setting-sources project,local), so the server's personal hooks
-don't also fire and ask twice. The hook reports the task as an ordinary
+v1.4.4 (audit S-2): the task loads no settings files at all
+(--setting-sources "" and --strict-mcp-config), only the relay's own hook
+settings. A repo's .claude/settings*.json allow rules, hooks and MCP servers
+can't pre-approve anything or run code, and the server's personal hooks don't
+also fire and ask twice. The repo's CLAUDE.md still loads (guidance only). The hook reports the task as an ordinary
 session (host = this server, project = folder name); its id is the task id.
 
 Standard library only.
@@ -130,8 +132,12 @@ def reply_page(meta, reply, offset):
     return 200, body
 
 
-def hook_settings(python, hook_path):
+def hook_settings(python, hook_path, config_path=None):
+    # v1.4.4: the hook ignores AGENTDECK_CONFIG when run as a hook, so the
+    # task's own hook config is passed on its command line.
     cmd = '"%s" "%s"' % (python, hook_path)
+    if config_path:
+        cmd += ' --config "%s"' % config_path
     hooks = {e: [{"hooks": [{"type": "command", "command": cmd, "timeout": 10}]}] for e in STATUS_EVENTS}
     hooks["PermissionRequest"] = [{"hooks": [{"type": "command", "command": cmd,
                                               "timeout": APPROVAL_TIMEOUT_S + 30}]}]
@@ -210,7 +216,11 @@ class Tasks:
                 continue
             for name in names:
                 path = os.path.join(root, name)
-                if name.startswith(".") or not os.path.isdir(path):
+                # v1.4.4 (SEC-11): a symlink could point anywhere (~, /), so
+                # only real folders directly inside the area count.
+                if name.startswith(".") or os.path.islink(path) or not os.path.isdir(path):
+                    continue
+                if os.path.dirname(os.path.realpath(path)) != root:
                     continue
                 key = area_name(name)   # "Dragon Hoard Game" -> "Dragon-Hoard-Game"
                 if key:
@@ -244,15 +254,18 @@ class Tasks:
     def command(self, session_id, prompt, model=None):
         args = [self.claude_path(), "-p", "--output-format", "stream-json", "--verbose"]
         if model:
-            assert MODEL_RE.match(model)
+            if not MODEL_RE.match(model):          # explicit checks: asserts vanish under python -O
+                raise ValueError("bad model")
             args += ["--model", model]
         args += [
                 "--permission-mode", "manual",
-                "--setting-sources", "project,local",
-                "--settings", json.dumps(hook_settings(self.python, self.hook_path)),
+                "--setting-sources", "",           # no user/project/local settings (audit S-2)
+                "--strict-mcp-config",             # and no MCP servers
+                "--settings", json.dumps(hook_settings(self.python, self.hook_path, self.hook_config_path)),
                 "--session-id", session_id,
                 "--", prompt]
-        assert not any(f in a for a in args[:-1] for f in FORBIDDEN_FLAGS)
+        if any(f in a for a in args[:-1] for f in FORBIDDEN_FLAGS):
+            raise ValueError("forbidden flag")
         return args
 
     # ---- API ----

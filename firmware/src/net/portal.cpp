@@ -18,6 +18,8 @@ static constexpr const char* kProbePath = "/generate_204";
 static constexpr uint32_t kProbeTimeoutMs = 6000;
 static constexpr uint32_t kRecheckMs = 60000;        // while not online
 static constexpr uint32_t kSessionCheckMs = 5000;    // while the pass-through is on
+static constexpr uint32_t kMaxSessionMs = 10 * 60 * 1000;  // v1.4.4 (SEC-6): hard cap, whatever the screen shows
+static constexpr size_t kPskLen = 12;                      // SEC-6: ~68 bits, was 8 digits (~27)
 static constexpr uint32_t kMinHeapForAp = 60000;
 
 static std::atomic<core::NetStatus> s_status{core::NetStatus::Unknown};
@@ -42,7 +44,7 @@ static std::atomic<bool> s_signedIn{false};
 static uint32_t s_sessionStart = 0;
 static bool s_sleepBefore = true;
 static char s_ssid[20];
-static char s_pw[12];
+static char s_pw[16];
 
 core::NetStatus status() { return s_status; }
 uint32_t portalEvents() { return s_portalEvents; }
@@ -150,6 +152,11 @@ static void task(void*) {
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(100));
     handleRequest();
+    if (s_session && millis() - s_sessionStart >= kMaxSessionMs) {  // SEC-6
+      logger::printf("[portal] pass-through closed after 10 minutes");
+      doStop();
+      app::notify(app::Change::Network);
+    }
     if (++tick < 10) continue;  // probes: about once a second at most
     tick = 0;
     if (WiFi.status() != WL_CONNECTED) {
@@ -222,7 +229,10 @@ static bool doStart(char* err, size_t errLen) {
   uint8_t mac[6];
   WiFi.macAddress(mac);
   snprintf(s_ssid, sizeof(s_ssid), "AgentDeck-%02x%02x", mac[4], mac[5]);
-  snprintf(s_pw, sizeof(s_pw), "%08lu", (unsigned long)(esp_random() % 100000000UL));
+  // SEC-6: 12 characters with no look-alikes (0/O, 1/l/I), shown as a QR code.
+  static const char kAlphabet[] = "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ";
+  for (size_t i = 0; i < kPskLen; i++) s_pw[i] = kAlphabet[esp_random() % (sizeof(kAlphabet) - 1)];
+  s_pw[kPskLen] = 0;
   IPAddress dns = WiFi.dnsIP();  // the hotel's DNS, so its sign-in redirects work for the phone
   // Modem sleep makes a soft-AP miss its beacons while the station sleeps, and
   // phones drop off; keep the radio awake while the pass-through is on.

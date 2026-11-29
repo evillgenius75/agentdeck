@@ -37,7 +37,10 @@ bool parseHubLine(const char* line, size_t len, HubMsg& out) {
     if (!validHubId(id) || parseApprovalObject(o, out.req) != ParseStatus::Ok) return false;
     int64_t rem = o["remaining_s"] | (int64_t)0;
     if (rem <= 0) return false;  // already over
-    out.req.timeoutS = clampApprovalTimeout(rem);
+    // S-6: the hub's own remaining time, not raised to the 5 s minimum, so the
+    // device never shows time the hub no longer has.
+    out.req.timeoutS = rem > (int64_t)kMaxApprovalTimeoutS ? kMaxApprovalTimeoutS : (uint32_t)rem;
+    out.req.exactTimeout = true;
     out.hubId = id;
     out.kind = HubKind::Approval;
   } else if (!strcmp(type, "usage")) {

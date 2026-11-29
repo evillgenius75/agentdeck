@@ -59,7 +59,7 @@ Usage:
   agentdeck_relay.py list-runners | revoke-runner NAME
 
 Files (mode 600, in ~/.config/agentdeck-relay/):
-  config.json  {"token", "port", "cwd", "claude"}
+  config.json  {"token", "port", "claude"}  (chat runs in <dir>/chat, v1.4.4)
   env          KEY=VALUE lines (CLAUDE_CODE_OAUTH_TOKEN) passed to claude
   state.json   conversations this relay created (only these can be resumed)
 
@@ -89,7 +89,7 @@ import agentdeck_hub  # noqa: E402  (v1.1 hub: hooks and device meet here)
 import agentdeck_tasks  # noqa: E402  (v1.1: tasks started from the device)
 import agentdeck_runners  # noqa: E402  (v1.3: tasks on any of your computers)
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
 SOCKET_TIMEOUT_S = 30         # P-3: per socket read
@@ -98,7 +98,9 @@ MAX_REPORT_BYTES = 80 * 1024   # v1.4.2: a runner's final report carries the tas
 REPLY_TIMEOUT_S = 180
 PING_EVERY_S = 15
 MAX_CONVERSATIONS = 200
-READ_ONLY_TOOLS = "Read,Grep,Glob,WebSearch,WebFetch"
+# v1.4.4 (audit SEC-3): chat may only search the web. No file tools (nothing
+# to read the relay's tokens with) and no WebFetch (no URL to send them to).
+CHAT_TOOLS = "WebSearch"
 DEFAULT_MODELS = ["sonnet", "haiku", "opus", "fable"]   # v1.4: what the device may pick (config "models")
 SYSTEM_PROMPT = ("Your answers are shown on a 320x240 handheld screen: be concise, use plain text, "
                  "no markdown tables or headings.")
@@ -158,11 +160,19 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 
 FAIL_LIMIT = 5          # failed auths per client per window
 FAIL_WINDOW_S = 60
-GLOBAL_FAIL_LIMIT = 30  # across all clients: lock everyone out for a window
+GLOBAL_FAIL_LIMIT = 30  # across all clients: lock out unknown tokens for a window (valid ones still pass)
+APPROVALS_PER_MIN = 30  # v1.4.4 (SEC-4): per hook/runner token
 
 
 def config_dir():
     return os.environ.get("AGENTDECK_RELAY_DIR") or os.path.join(os.path.expanduser("~"), ".config", "agentdeck-relay")
+
+
+def chat_dir():
+    """v1.4.4: chat's working folder, empty and private."""
+    d = os.path.join(config_dir(), "chat")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
 
 
 def _write_private(path, text):
@@ -189,7 +199,7 @@ def load_config(create=False):
         alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         cfg["token"] = "".join(secrets.choice(alphabet) for _ in range(32))
         changed = True
-    for key, default in (("port", 8788), ("cwd", "~"), ("claude", "~/.local/bin/claude")):
+    for key, default in (("port", 8788), ("claude", "~/.local/bin/claude")):
         if key not in cfg:
             cfg[key] = default
             changed = True
@@ -277,6 +287,26 @@ class RateLimiter:
             self.global_fails.append(now)
 
 
+class TokenBudget:
+    """v1.4.4 (SEC-4): at most `limit` approvals a minute per token, so one
+    hook can't flood the device."""
+    def __init__(self, limit=APPROVALS_PER_MIN, window_s=60):
+        self.limit, self.window_s = limit, window_s
+        self.lock = threading.Lock()
+        self.seen = {}
+
+    def take(self, key, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            q = [t for t in self.seen.get(key, []) if t > now - self.window_s]
+            if len(q) >= self.limit:
+                self.seen[key] = q
+                return False
+            q.append(now)
+            self.seen[key] = q
+            return True
+
+
 def tool_detail(name, inp):
     """Short description of a tool call for the device's transcript."""
     if not isinstance(inp, dict):
@@ -336,6 +366,9 @@ class Relay:
         self.cfg = cfg
         self.state = State()
         self.limiter = RateLimiter()
+        self.budget = TokenBudget()
+        self.cfg_mtime = self._cfg_mtime()
+        self.cfg_checked = time.monotonic()
         self.busy = threading.Lock()
         self.hub = agentdeck_hub.Hub()
         # Tasks' own hook reports to this hub with a token that lives only in
@@ -359,20 +392,50 @@ class Relay:
     def set_hub_url(self, url):
         self.tasks.write_hook_config(url, self.internal_hook_token)
 
+    @staticmethod
+    def _cfg_mtime():
+        try:
+            return os.stat(os.path.join(config_dir(), "config.json")).st_mtime
+        except OSError:
+            return None
+
+    def reload_tokens(self):
+        """v1.4.4 (SEC-4): pick up added or revoked tokens without a restart.
+        Checks the config file's mtime at most once a second."""
+        now = time.monotonic()
+        if now - self.cfg_checked < 1.0:
+            return
+        self.cfg_checked = now
+        m = self._cfg_mtime()
+        if m is None or m == self.cfg_mtime:
+            return
+        self.cfg_mtime = m
+        try:
+            fresh = load_config()
+        except Exception:
+            return
+        for k in ("token", "hooks", "runners", "models"):
+            if k in fresh:
+                self.cfg[k] = fresh[k]
+            else:
+                self.cfg.pop(k, None)
+
     def identify(self, header):
-        """(role, runner name) for an Authorization header: role is 'device',
-        'hook', 'runner' or None. Every token is compared (constant time) so
-        timing doesn't reveal which kind matched."""
+        """(role, name) for an Authorization header: role is 'device', 'hook',
+        'runner' or None; name is the hook or runner token's name (None for
+        the device and the tasks' internal token). Every token is compared
+        (constant time) so timing doesn't reveal which kind matched."""
+        self.reload_tokens()
         given = (header or "").encode()
         found, name = None, None
         if hmac.compare_digest(given, ("Bearer " + self.cfg["token"]).encode()):
             found = "device"
         hooks = self.cfg.get("hooks")
-        tokens = list(hooks.values()) if isinstance(hooks, dict) else []
-        for tok in tokens + [self.internal_hook_token]:
+        named = list(hooks.items()) if isinstance(hooks, dict) else []
+        for hname, tok in named + [(None, self.internal_hook_token)]:
             if isinstance(tok, str) and len(tok) >= 24 and \
                     hmac.compare_digest(given, ("Bearer " + tok).encode()) and not found:
-                found = "hook"
+                found, name = "hook", hname
         runners = self.cfg.get("runners")
         for rname, tok in (runners.items() if isinstance(runners, dict) else []):
             if isinstance(tok, str) and len(tok) >= 24 and \
@@ -406,11 +469,12 @@ class Relay:
         return (isinstance(model, str) and model in self.models()), model
 
     def command(self, message, conversation, new, model=None):
-        # --tools limits what exists (read-only); --allowedTools pre-approves those
-        # so reads outside ~ (e.g. /etc/os-release) aren't refused by dontAsk.
+        # --tools limits what exists; --allowedTools pre-approves it under
+        # dontAsk. No settings files or MCP servers are loaded (audit SEC-3).
         args = [self.claude_path(), "-p", "--output-format", "stream-json", "--verbose",
-                "--include-partial-messages", "--tools", READ_ONLY_TOOLS,
-                "--allowedTools", READ_ONLY_TOOLS, "--permission-mode", "dontAsk",
+                "--include-partial-messages", "--tools", CHAT_TOOLS,
+                "--allowedTools", CHAT_TOOLS, "--permission-mode", "dontAsk",
+                "--setting-sources", "", "--strict-mcp-config",
                 "--append-system-prompt", SYSTEM_PROMPT]
         args += ["--session-id", conversation] if new else ["--resume", conversation]
         if model:
@@ -464,8 +528,10 @@ def make_handler(relay):
             sys.stderr.write("%s %s\n" % (self.client_key(), fmt % args))
 
         def client_key(self):
+            # v1.4.4 (SEC-5): the right-most entry is the one the proxy (Funnel)
+            # added; anything left of it came from the client and can be forged.
             fwd = self.headers.get("X-Forwarded-For") if hasattr(self, "headers") and self.headers else None
-            return (fwd.split(",")[0].strip() if fwd else None) or self.client_address[0]
+            return (fwd.split(",")[-1].strip() if fwd else None) or self.client_address[0]
 
         def send_json(self, code, obj=None):
             data = b"" if obj is None else (json.dumps(obj) + "\n").encode()
@@ -480,15 +546,18 @@ def make_handler(relay):
         def authorized(self, roles=("device",)):
             """True if the token has one of `roles`; otherwise answers 401/429."""
             client = self.client_key()
+            role, name = relay.identify(self.headers.get("Authorization"))
+            self.role = role
+            self.runner_name = name if role == "runner" else None
+            self.token_name = name
+            if role is not None and role in roles:
+                return True        # SEC-5: a valid token is never locked out
             if relay.limiter.blocked(client):
                 self.send_json(429)
                 return False
-            role, self.runner_name = relay.identify(self.headers.get("Authorization"))
-            if role not in roles:
-                relay.limiter.failure(client)
-                self.send_json(401)
-                return False
-            return True
+            relay.limiter.failure(client)
+            self.send_json(401)
+            return False
 
         def read_json(self, limit=MAX_BODY_BYTES):
             """Body as JSON, or None after answering 400/413."""
@@ -504,7 +573,7 @@ def make_handler(relay):
                 return None
             try:
                 return json.loads(self.rfile.read(length))
-            except ValueError:
+            except (ValueError, RecursionError):
                 self.send_json(400, {"error": "malformed JSON"})
                 return None
 
@@ -541,8 +610,10 @@ def make_handler(relay):
                     self.ndjson(lambda w: relay.runners.stream(self.runner_name, w))
                 return
             if path == "/api/v1/health":
-                return self.send_json(200, {"ok": True, "version": VERSION, "hub": True,
-                                            "devices": relay.hub.devices})
+                h = {"ok": True, "version": VERSION, "hub": True}
+                if relay.identify(self.headers.get("Authorization"))[0]:   # SEC-8: token holders only
+                    h["devices"] = relay.hub.devices
+                return self.send_json(200, h)
             if path == "/api/v1/sessions":
                 if self.authorized(("hook", "runner", "device")):
                     self.send_json(*relay.hub.sessions())
@@ -612,11 +683,17 @@ def make_handler(relay):
             body = self.read_json()
             if body is None:
                 return
+            # v1.4.4 (SEC-4): a named hook or runner token is that machine; it
+            # can't put another machine's name on its cards.
+            if isinstance(body, dict) and self.role in ("hook", "runner") and self.token_name:
+                body["host"] = self.token_name
             if path == "/api/v1/usage":
                 return self.send_json(*relay.hub.put_usage(body, self.runner_name))
             if path == "/api/v1/events":
                 return self.send_json(*relay.hub.post_event(body))
             if path == "/api/v1/approvals":
+                if self.role != "device" and not relay.budget.take((self.role, self.token_name)):
+                    return self.send_json(429, {"error": "too many approvals"})
                 return self.send_json(*relay.hub.create_approval(body))
             self.send_json(404, {"error": "not found"})
 
@@ -661,7 +738,7 @@ def make_handler(relay):
                 return self.send_json(413, {"error": "body too large"})
             try:
                 body = json.loads(self.rfile.read(length))
-            except ValueError:
+            except (ValueError, RecursionError):
                 return self.send_json(400, {"error": "malformed JSON"})
             if not isinstance(body, dict):
                 return self.send_json(400, {"error": "malformed JSON"})
@@ -725,7 +802,7 @@ def make_handler(relay):
             env = dict(os.environ)
             env.update(load_env_file())
             env["AGENTDECK_DISABLE"] = "1"  # keep device chats out of the device's session list
-            cwd = os.path.expanduser(relay.cfg.get("cwd") or "~")
+            cwd = chat_dir()   # an empty folder, not ~ (audit SEC-3); "cwd" in config is ignored
             try:
                 proc = subprocess.Popen(relay.command(message, conv, new, model), cwd=cwd, env=env,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -790,7 +867,7 @@ def make_handler(relay):
                         continue
                     try:
                         event = json.loads(raw)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     limits = agentdeck_tasks.usage_from_rate_event(event)
                     if limits:

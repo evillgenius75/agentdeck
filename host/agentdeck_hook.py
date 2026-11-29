@@ -15,12 +15,21 @@ Claude Code runs this for each hook event with the event JSON on stdin:
 CLI use:  agentdeck_hook.py status --source backup --state working --text "Nightly backup"
           agentdeck_hook.py check
 
-Config: ~/.agentdeck/config.json (or $AGENTDECK_CONFIG), e.g.
+Config: ~/.agentdeck/config.json (or --config PATH; $AGENTDECK_CONFIG for the CLI), e.g.
   {"targets": [{"url": "http://agentdeck.local:8080", "token": "..."},
                {"url": "https://server.tailnet.ts.net", "token": "...", "kind": "hub"},
                {"url": "http://pizero.local:8080", "kind": "legacy"}],
    "approval_timeout_s": 60, "skip_tools": ["AskUserQuestion", "ExitPlanMode"]}
-$AGENTDECK_URL and $AGENTDECK_TOKEN override the targets with a single device.
+$AGENTDECK_URL and $AGENTDECK_TOKEN override the targets with a single device,
+for the CLI only. v1.4.4 (audit SEC-9): when run as a hook, the AGENTDECK_URL /
+TOKEN / CONFIG environment overrides are ignored, so a project's settings can't
+point approvals at a server that answers "allow".
+
+LAN signing (v1.4.4, audit S-3/SEC-1): requests to a device ("agentdeck"
+targets) carry an HMAC of the request made with the token instead of the token
+itself, and the hook accepts a decision only with the device's HMAC over
+(approval id, decision, this request's nonce). An unsigned or wrongly signed
+decision is no decision. Hub targets use Bearer over TLS.
 
 Hub (v1.1): when a "hub" target is configured (the relay on your server; see
 agentdeck_relay.py add-hook), events and approvals go only to the hub, which
@@ -31,6 +40,8 @@ child process, so a slow internet link never delays Claude Code.
 Python 3.9+, standard library only.
 """
 import argparse
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -43,7 +54,7 @@ import threading
 import time
 import urllib.parse
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 STATUS_CONNECT_S = 0.3   # HI-2
 STATUS_TOTAL_S = 1.0
@@ -84,8 +95,15 @@ LEGACY_STATE = {
 
 # ---------------------------------------------------------------- config ----
 
+CONFIG_OVERRIDE = None   # --config PATH
+_ALLOW_ENV = True        # False while running as a hook (SEC-9)
+
+
 def config_path():
-    return os.environ.get("AGENTDECK_CONFIG") or os.path.join(os.path.expanduser("~"), ".agentdeck", "config.json")
+    if CONFIG_OVERRIDE:
+        return CONFIG_OVERRIDE
+    env = os.environ.get("AGENTDECK_CONFIG") if _ALLOW_ENV else None
+    return env or os.path.join(os.path.expanduser("~"), ".agentdeck", "config.json")
 
 
 def load_config():
@@ -100,8 +118,8 @@ def load_config():
     targets = cfg.get("targets")
     if not isinstance(targets, list):
         targets = []
-    env_url = os.environ.get("AGENTDECK_URL")
-    env_token = os.environ.get("AGENTDECK_TOKEN")
+    env_url = os.environ.get("AGENTDECK_URL") if _ALLOW_ENV else None
+    env_token = os.environ.get("AGENTDECK_TOKEN") if _ALLOW_ENV else None
     if env_url:
         targets = [{"url": env_url, "token": env_token or ""}]
     elif env_token and targets:
@@ -116,17 +134,51 @@ def log_error(msg):
         path = os.path.join(os.path.dirname(config_path()), "hook.log")
         if os.path.exists(path) and os.path.getsize(path) > 256 * 1024:
             os.replace(path, path + ".1")
-        with open(path, "a", encoding="utf-8") as f:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)   # SEC-9: private
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
     except Exception:
         pass
 
 
+# --------------------------------------------------------------- signing ----
+
+def _hmac_hex(token, text):
+    return hmac.new(token.encode("utf-8"), text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sign_request(token, method, path, body=b"", ts=None, nonce=None):
+    """v1.4.4: the LAN Authorization header. `path` excludes the query string.
+    sig = HMAC-SHA256(token, METHOD\npath\nts\nnonce\nsha256hex(body)).
+    Returns (header value, nonce)."""
+    ts = int(time.time()) if ts is None else int(ts)
+    nonce = nonce or os.urandom(8).hex()
+    msg = "%s\n%s\n%d\n%s\n%s" % (method.upper(), path, ts, nonce, hashlib.sha256(body or b"").hexdigest())
+    return "AgentDeck ts=%d,nonce=%s,sig=%s" % (ts, nonce, _hmac_hex(token, msg)), nonce
+
+
+def decision_sig(token, approval_id, decision, nonce):
+    """What the device puts in X-AgentDeck-Sig for an allow/deny answer."""
+    return _hmac_hex(token, "decision\n%s\n%s\n%s" % (approval_id, decision, nonce))
+
+
+def verify_decision(token, approval_id, decision, nonce, sig):
+    if not (token and nonce and isinstance(sig, str)):
+        return False
+    return hmac.compare_digest(decision_sig(token, approval_id, decision, nonce), sig.strip().lower())
+
+
+def signs(target):
+    """Device (LAN) targets are signed; hubs use Bearer over TLS; legacy has no auth."""
+    return target.get("kind", "agentdeck") == "agentdeck"
+
+
 # ------------------------------------------------------------------ http ----
 
-def request(target, method, path, body=None, connect_s=STATUS_CONNECT_S, total_s=STATUS_TOTAL_S):
+def request(target, method, path, body=None, connect_s=STATUS_CONNECT_S, total_s=STATUS_TOTAL_S, info=None):
     """One HTTP request. Returns (status, parsed_json_or_None). Raises on
-    network errors or when total_s is exceeded."""
+    network errors or when total_s is exceeded. `info` (a dict) receives the
+    request's "nonce" and the response's "sig" header for signed targets."""
     u = urllib.parse.urlsplit(target["url"])
     host = u.hostname or ""
     deadline = time.monotonic() + total_s
@@ -147,11 +199,17 @@ def request(target, method, path, body=None, connect_s=STATUS_CONNECT_S, total_s
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         token = target.get("token")
-        if token:
-            headers["Authorization"] = "Bearer " + token
         prefix = u.path.rstrip("/")
+        nonce = None
+        if token and signs(target):
+            headers["Authorization"], nonce = sign_request(token, method, prefix + path.split("?")[0], data or b"")
+        elif token:
+            headers["Authorization"] = "Bearer " + token
         conn.request(method, prefix + path, body=data, headers=headers)
         resp = conn.getresponse()
+        if info is not None:
+            info["nonce"] = nonce
+            info["sig"] = resp.getheader("X-AgentDeck-Sig")
         raw = resp.read(64 * 1024)
         try:
             parsed = json.loads(raw) if raw else None
@@ -256,6 +314,13 @@ def summarize(tool, tool_input):
 
 def build_detail(tool, tool_input):
     """HI-3.2: masked tool input, truncated to 1 KB."""
+    return build_detail_full(tool, tool_input)[0]
+
+
+def build_detail_full(tool, tool_input):
+    """-> (detail, hidden_bytes): the shown text and how many bytes of the
+    masked input it leaves out (v1.4.4, audit S-4: the device won't allow
+    something it can't show in full)."""
     ti = tool_input if isinstance(tool_input, dict) else {"input": tool_input}
     parts = []
     if tool in ("Bash", "PowerShell") and isinstance(ti.get("command"), str):
@@ -272,7 +337,10 @@ def build_detail(tool, tool_input):
         parts.append(str(ti.get("content", "")))
     else:
         parts.append(json.dumps(ti, indent=1, ensure_ascii=False, default=str))
-    return truncate_utf8(mask_secrets("\n".join(parts)), DETAIL_MAX_BYTES)
+    full = mask_secrets("\n".join(parts))
+    shown = truncate_utf8(full, DETAIL_MAX_BYTES)
+    hidden = 0 if shown == full else len(full.encode("utf-8")) - len(shown[:-3].encode("utf-8"))
+    return shown, hidden
 
 
 # --------------------------------------------------------- status events ----
@@ -402,15 +470,18 @@ class Bridge:
     def decide(self, event):
         tool = str(event.get("tool_name") or "unknown")
         tool_input = event.get("tool_input")
+        detail, hidden = build_detail_full(tool, tool_input)
         body = {
             "session_id": str(event.get("session_id") or "unknown"),
             "project": project_of(event),
             "host": host_name(),
             "tool": tool,
             "summary": summarize(tool, tool_input),
-            "detail": build_detail(tool, tool_input),
+            "detail": detail,
             "timeout_s": self.timeout_s,
         }
+        if hidden:
+            body["hidden_bytes"] = hidden
         status, resp = request(self.target, "POST", "/api/v1/approvals", body,
                                connect_s=self.connect_s, total_s=self.connect_s + 3.0)
         if status != 201 or not isinstance(resp, dict) or not resp.get("id"):
@@ -422,10 +493,11 @@ class Bridge:
         while time.monotonic() < deadline:
             wait = int(max(1, min(POLL_WAIT_S, deadline - time.monotonic())))
             started = time.monotonic()
+            info = {}
             try:
                 status, resp = request(self.target, "GET",
                                        "/api/v1/approvals/%s?wait=%d" % (self.approval_id, wait),
-                                       connect_s=self.connect_s, total_s=wait + self.connect_s + 5)
+                                       connect_s=self.connect_s, total_s=wait + self.connect_s + 5, info=info)
             except Exception as e:  # transient network trouble: retry until the deadline
                 failures += 1
                 log_error("approval poll error: %r" % (e,))
@@ -436,6 +508,10 @@ class Bridge:
             if status != 200 or not isinstance(resp, dict):
                 break
             decision = resp.get("decision")
+            if decision in ("allow", "deny") and signs(self.target) and not verify_decision(
+                    self.target.get("token"), self.approval_id, decision, info.get("nonce"), info.get("sig")):
+                log_error("unsigned or forged %s for %s: ignored" % (decision, self.approval_id))
+                break      # no decision (cancel below); the terminal asks (S-3)
             if decision in ("allow", "deny"):
                 self.done = True
                 if decision == "deny":
@@ -546,6 +622,15 @@ def cmd_check(cfg):
 
 
 def run_hook(stdin=None, stdout=None):
+    global _ALLOW_ENV
+    _ALLOW_ENV = False      # SEC-9: the environment can't redirect the hook
+    try:
+        return _run_hook(stdin, stdout)
+    finally:
+        _ALLOW_ENV = True
+
+
+def _run_hook(stdin=None, stdout=None):
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     # Set by the chat relay for its own claude processes, so device chats don't
@@ -575,7 +660,13 @@ def run_hook(stdin=None, stdout=None):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
+    global CONFIG_OVERRIDE
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--config" in argv:            # the hook's own config path, on its command line
+        i = argv.index("--config")
+        if i + 1 < len(argv):
+            CONFIG_OVERRIDE = argv[i + 1]
+            del argv[i:i + 2]
     if not argv or argv[0] == "hook":
         try:
             return run_hook()

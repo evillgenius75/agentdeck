@@ -245,7 +245,9 @@ def call(s, method, path, token=None, body=None, timeout=10):
 
 def test_health_needs_no_token(server):
     code, body = call(server, "GET", "/api/v1/health")
-    assert code == 200 and body["hub"] is True and body["devices"] == 0
+    assert code == 200 and body["hub"] is True and "devices" not in body   # SEC-8
+    code, body = call(server, "GET", "/api/v1/health", server.hook)
+    assert body["devices"] == 0
 
 
 def test_hook_token_posts_events_but_cannot_stream_or_decide(server):
@@ -257,6 +259,18 @@ def test_hook_token_posts_events_but_cannot_stream_or_decide(server):
     assert call(server, "POST", "/api/v1/approvals/%s/decision" % aid, server.hook, {"decision": "allow"})[0] == 401
     assert call(server, "GET", "/api/v1/approvals/%s" % aid, server.hook)[1]["decision"] == "pending"
     assert call(server, "POST", "/v1/chat", server.hook, {"message": "hi"})[0] == 401   # chat is device-only
+
+
+def test_hook_token_name_is_the_host_and_approvals_are_budgeted(server):
+    """SEC-4: a hook can't claim another machine's name or flood the device.
+    S-4: hidden_bytes reaches the device."""
+    server.relay.hub.devices = 1
+    call(server, "POST", "/api/v1/approvals", server.hook, appr(host="someone-else", hidden_bytes=2048))
+    a = next(iter(server.relay.hub.approvals.values()))
+    assert a.req["host"] == "laptop" and a.req["hidden_bytes"] == 2048
+    server.relay.budget.limit = 2
+    codes = [call(server, "POST", "/api/v1/approvals", server.hook, appr(sid="s%d" % i))[0] for i in range(3)]
+    assert codes[-1] == 429
 
 
 def test_bad_tokens_rejected(server):

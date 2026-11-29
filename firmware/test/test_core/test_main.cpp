@@ -22,6 +22,8 @@
 #include "core/session_store.h"
 #include "core/runners.h"
 #include "core/taskreply.h"
+#include "core/keyguard.h"
+#include "core/lanauth.h"
 
 using namespace core;
 
@@ -1355,6 +1357,148 @@ static void test_config_copy_choice() {
   TEST_ASSERT_EQUAL_UINT32(0, d.gen);
 }
 
+
+// ---- v1.4.4 audit S-1 / S-4 / S-6 ------------------------------------------
+
+static void test_keyguard_continuous_typing_never_arms() {
+  KeyGuard g;
+  uint32_t t = 10000;
+  for (int i = 0; i < 20; i++) g.noteKey(t += 300);   // typing before the modal
+  g.onShow(t += 100);
+  TEST_ASSERT_TRUE(g.locked());                         // was typing: locked
+  for (int i = 0; i < 20; i++) {
+    t += 300;
+    TEST_ASSERT_FALSE(g.armed(t));                      // a 'y' here never counts
+    g.noteKey(t);
+  }
+  t += 5000;
+  TEST_ASSERT_FALSE(g.armed(t));                        // still locked after a pause
+  g.unlock();                                           // trackball click
+  TEST_ASSERT_TRUE(g.armed(t));
+}
+
+static void test_keyguard_quiet_period() {
+  KeyGuard g;
+  g.onShow(1000);                                       // no typing before
+  TEST_ASSERT_FALSE(g.locked());
+  TEST_ASSERT_FALSE(g.armed(1000 + kKeyQuietMs - 1));
+  TEST_ASSERT_TRUE(g.armed(1000 + kKeyQuietMs));
+  g.noteKey(2000);                                      // any key restarts the quiet period
+  TEST_ASSERT_FALSE(g.armed(2000 + kKeyQuietMs - 1));
+  TEST_ASSERT_TRUE(g.armed(2000 + kKeyQuietMs));
+  // Typing that stopped more than 2 s before the modal doesn't lock it.
+  KeyGuard h;
+  h.noteKey(5000);
+  h.onShow(5000 + kTypingLockMs);
+  TEST_ASSERT_FALSE(h.locked());
+  TEST_ASSERT_TRUE(h.armed(5000 + kTypingLockMs + kKeyQuietMs));
+}
+
+static void test_keyguard_reason_editor_hands_over() {
+  // Deny A, type a reason; B takes the screen mid-sentence: B starts locked.
+  KeyGuard g;
+  g.onShow(1000);
+  g.noteKey(3000);                                      // 'n' on A
+  for (uint32_t t = 3200; t < 6000; t += 150) g.noteKey(t);   // "you should use..."
+  g.onShow(6000);                                       // B appears
+  TEST_ASSERT_TRUE(g.locked());
+  TEST_ASSERT_FALSE(g.armed(6100));
+  g.restart(9000);                                      // screen woke: keeps the lock
+  TEST_ASSERT_TRUE(g.locked());
+}
+
+static void test_hidden_bytes_block_allow() {
+  ApprovalQueue q;
+  ApprovalRequest r = areq("s1");
+  r.hiddenBytes = 2048;
+  TEST_ASSERT_NOT_NULL(q.create(r, "aaaa", 1000));
+  TEST_ASSERT_NULL(q.decide("aaaa", true, 1500));       // allow refused
+  TEST_ASSERT_EQUAL(Decision::Pending, q.find("aaaa")->decision);
+  TEST_ASSERT_NOT_NULL(q.decide("aaaa", false, 1600));  // deny still works
+  ApprovalBody b;
+  const char* json = R"({"session_id":"s","tool":"Bash","detail":"x","hidden_bytes":4096})";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseApproval(json, strlen(json), b));
+  TEST_ASSERT_EQUAL_UINT32(4096, b.req.hiddenBytes);
+  const char* json2 = R"({"session_id":"s","tool":"Bash","hidden_bytes":-5})";
+  TEST_ASSERT_EQUAL(ParseStatus::Ok, parseApproval(json2, strlen(json2), b));
+  TEST_ASSERT_EQUAL_UINT32(0, b.req.hiddenBytes);
+}
+
+static void test_hub_remaining_not_raised() {
+  HubMsg m;
+  char line[300];
+  snprintf(line, sizeof line, R"({"type":"approval","id":"%s","session_id":"s1","tool":"Bash","remaining_s":2})", kHid);
+  TEST_ASSERT_TRUE(hubParse(line, m));
+  TEST_ASSERT_EQUAL_UINT32(2, m.req.timeoutS);          // S-6: not raised to 5 s
+  ApprovalQueue q;
+  q.create(m.req, "bbbb", 1000);
+  TEST_ASSERT_EQUAL_UINT32(2000, q.find("bbbb")->timeoutMs);
+}
+
+
+static void test_sha256_known() {
+  char h[65];
+  sha256Hex("", 0, h);
+  TEST_ASSERT_EQUAL_STRING("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", h);
+  sha256Hex("abc", 3, h);
+  TEST_ASSERT_EQUAL_STRING("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", h);
+  std::string big(1000, 'a');
+  sha256Hex(big.data(), big.size(), h);
+  TEST_ASSERT_EQUAL_STRING("41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3", h);
+  // RFC 4231 test case 2
+  hmacSha256Hex("Jefe", "what do ya want for nothing?", 28, h);
+  TEST_ASSERT_EQUAL_STRING("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", h);
+}
+
+// Same vector as host/tests/test_hook.py::test_signature_vector.
+static void test_lan_hmac_vector() {
+  const char* token = "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
+  char body[65];
+  sha256Hex("{\"a\":1}", 7, body);
+  const char* hdr = "AgentDeck ts=1795980000,nonce=00112233aabbccdd,"
+                    "sig=10e936165c10fde6fb78ec9045da4ed9ae394c641aba3c86538ad1b17e85449d";
+  SignedAuth a;
+  TEST_ASSERT_EQUAL(AuthResult::Ok, verifyRequest(token, hdr, "POST", "/api/v1/approvals", body, 0, &a));
+  TEST_ASSERT_EQUAL_STRING("00112233aabbccdd", a.nonce);
+  TEST_ASSERT_EQUAL(AuthResult::Ok, verifyRequest(token, hdr, "POST", "/api/v1/approvals", body, 1795980100, nullptr));
+  TEST_ASSERT_EQUAL(AuthResult::Stale, verifyRequest(token, hdr, "POST", "/api/v1/approvals", body, 1795980200, nullptr));
+  TEST_ASSERT_EQUAL(AuthResult::BadSig, verifyRequest(token, hdr, "POST", "/api/v1/events", body, 0, nullptr));
+  TEST_ASSERT_EQUAL(AuthResult::BadSig, verifyRequest("other-token-xxxxxxxxxxxxxxxxxxxx", hdr, "POST", "/api/v1/approvals", body, 0, nullptr));
+  TEST_ASSERT_EQUAL(AuthResult::BadHeader, verifyRequest(token, "Bearer kkkk", "POST", "/api/v1/approvals", body, 0, nullptr));
+  TEST_ASSERT_EQUAL(AuthResult::BadHeader, verifyRequest(token, nullptr, "GET", "/", body, 0, nullptr));
+  TEST_ASSERT_FALSE(parseSignedAuth("AgentDeck ts=1,nonce=XYZ,sig=00", a));
+  char d[65];
+  decisionSig(token, "abc", "allow", "00112233aabbccdd", d);
+  TEST_ASSERT_EQUAL_STRING("d93800e003edc9623c5ab7ca3289129a3ba6e31cc24d66366661088ab20f33b0", d);
+}
+
+static void test_nonce_ring() {
+  NonceRing r;
+  TEST_ASSERT_FALSE(r.seen("00112233aabbccdd"));
+  r.add("00112233aabbccdd");
+  TEST_ASSERT_TRUE(r.seen("00112233aabbccdd"));
+  char n[17];
+  for (int i = 0; i < (int)kNonceRing; i++) {
+    snprintf(n, sizeof n, "%016x", i + 1);
+    r.add(n);
+  }
+  TEST_ASSERT_FALSE(r.seen("00112233aabbccdd"));   // pushed out after kNonceRing more
+}
+
+
+static void test_ota_versions_and_message() {
+  TEST_ASSERT_EQUAL(0, compareVersions("1.4.4", "1.4.4"));
+  TEST_ASSERT_EQUAL(-1, compareVersions("1.4.3", "1.4.4"));
+  TEST_ASSERT_EQUAL(1, compareVersions("1.4.10", "1.4.9"));
+  TEST_ASSERT_EQUAL(1, compareVersions("1.5", "1.4.9"));
+  TEST_ASSERT_EQUAL(0, compareVersions("1.4.4-bad", "1.4.4"));
+  TEST_ASSERT_EQUAL(-1, compareVersions("", "1.0"));
+  char m[160];
+  TEST_ASSERT_TRUE(otaSignedMessage("1.4.4", "ab12", m, sizeof m));
+  TEST_ASSERT_EQUAL_STRING("agentdeck-ota\n1.4.4\nab12", m);
+  TEST_ASSERT_FALSE(otaSignedMessage("1.4.4", "ab12", m, 10));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -1446,5 +1590,14 @@ int main() {
   RUN_TEST(test_reply_piece_malformed);
   RUN_TEST(test_reply_pages);
   RUN_TEST(test_config_copy_choice);
+  RUN_TEST(test_keyguard_continuous_typing_never_arms);
+  RUN_TEST(test_keyguard_quiet_period);
+  RUN_TEST(test_keyguard_reason_editor_hands_over);
+  RUN_TEST(test_hidden_bytes_block_allow);
+  RUN_TEST(test_hub_remaining_not_raised);
+  RUN_TEST(test_sha256_known);
+  RUN_TEST(test_lan_hmac_vector);
+  RUN_TEST(test_nonce_ring);
+  RUN_TEST(test_ota_versions_and_message);
   return UNITY_END();
 }

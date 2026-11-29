@@ -163,6 +163,8 @@ By default `/task` runs on the server that runs the relay. Any other computer wi
    python3 ~/.local/share/agentdeck-runner/agentdeck_runner.py add-area ~/code
    ```
 
+   A project area means trusting every repo in it: the device can start Claude Code in any of them. Since v1.4.4, tasks load none of the repo's `.claude/settings*.json` (no allow rules, hooks or MCP servers from it), but its CLAUDE.md still reaches Claude. Symlinked folders inside an area are skipped.
+
    Folder names with spaces or other symbols get a safe name ("Dragon Hoard Game" shows as `Dragon-Hoard-Game`). The device lists up to 16 projects per computer (alphabetically). `list-projects` shows them all; `remove-area` undoes it. The server works the same way: `agentdeck_relay.py add-area ~/dev/projects`, then restart the relay.
 
 On the device, `/task` now shows "pick a machine" when more than one is online, then that machine's projects. Tasks run there with that computer's own Claude login and the same rules as on the server: nothing pre-approved, every change asks the device. A computer that's asleep or offline isn't listed; if it drops off mid-task, the card changes to "<name> went offline" after 2 minutes. `agentdeck_runner.py status` shows its setup; `list-runners` and `revoke-runner` on the server manage tokens. A runner token can send cards and ask for approvals (for its own tasks), but can never answer approvals or start tasks.
@@ -173,7 +175,7 @@ Hotels, airlines, airline clubs and coffee shops often show a sign-in page befor
 
 1. Join the network on the T-Deck as usual (**S → Wi-Fi networks**; leave the password empty for an open network). Up to 5 networks are remembered.
 2. If the hub can't be reached, the device checks the connection. When a sign-in page is in the way, it beeps and says **"This Wi-Fi needs a sign-in page: press W"**; the hub icon shows "!".
-3. Press **W** on Home, then **Enter**. The T-Deck starts its own small Wi-Fi network (`AgentDeck-xxxx`, a new 8-digit password each time) and shows a QR code.
+3. Press **W** on Home, then **Enter**. The T-Deck starts its own small Wi-Fi network (`AgentDeck-xxxx`, a new 12-character password each time) and shows a QR code.
 4. Scan the QR code with your phone's camera to join it. **Use an Android phone or a laptop for now:** iPhones join the T-Deck's network but don't get an address from it (a known v1.2 limitation, still being investigated). The hotel's sign-in page opens on the phone; sign in there. Your phone's traffic goes out through the T-Deck, so the hotel lets the T-Deck online.
 5. The T-Deck notices the internet works, shows **Signed in**, and turns its own network off after 5 seconds. The hub reconnects by itself.
 
@@ -187,7 +189,7 @@ Allow the folders tasks may work in, on the server:
 python3 ~/.local/share/agentdeck-relay/agentdeck_relay.py add-project website ~/code/website
 ```
 
-Then, in chat on the device, type `/task`, pick the project, and type or say what to do. Claude Code runs on the server in that folder with the normal tools, but with nothing pre-approved: every change asks the device first, and no answer means no. The task shows as a card (host = your server); open it and press **K**, then **Y**, to stop it. At most 2 tasks run at once, each for up to 30 minutes. Tasks use only the project's own Claude Code settings plus AgentDeck's hook, not your personal ones.
+Then, in chat on the device, type `/task`, pick the project, and type or say what to do. Claude Code runs on the server in that folder with the normal tools, but with nothing pre-approved: every change asks the device first, and no answer means no. The task shows as a card (host = your server); open it and press **K**, then **Y**, to stop it. At most 2 tasks run at once, each for up to 30 minutes. Tasks load no Claude Code settings files at all (not yours, not the project's `.claude/settings*.json`) and no MCP servers, only AgentDeck's hook (v1.4.4), so nothing in a repo can pre-approve a step or run a hook.
 
 ## Keys and touch
 
@@ -216,7 +218,9 @@ Then, in chat on the device, type `/task`, pick the project, and type or say wha
 | Task card detail | `K`, then `Y` within 5 s | Stop the task |
 | Chat | Backspace on an empty line | Back to Home |
 
-Approvals and keypresses are ignored for the first 500 ms after a prompt appears, so a key already held down can't answer it.
+Typing can't answer a prompt (v1.4.4). Y and N work only after 800 ms with no keypress, counted from when the prompt appears and from every key since. If you were typing in the 2 s before it appeared (a chat message, a deny reason), its keys start **locked**: the prompt says so, and a trackball click unlocks them. Touch is unchanged: tap Deny, or hold Allow for 1 s (ignored in the first 500 ms).
+
+When a request is too long to show in full on the device (over 1 KB of input), the prompt says how many bytes aren't shown and Allow is disabled; deny on the device or answer in the terminal.
 
 ## Firmware updates over Wi-Fi
 
@@ -230,26 +234,40 @@ cd firmware && pio run -e tdeck
 python3 tools/ota.py
 ```
 
-`ota.py` reads the device URL and token from `~/.agentdeck/config.json` (or `--url` and `AGENTDECK_TOKEN`), uploads the image with its MD5, and waits. The device beeps and asks **"Install firmware X?"**. Press **Y** or hold **Install** within 2 minutes; **N**, Cancel, or no answer discards it. Approvals that arrive meanwhile are shown on top of the prompt.
+Updates are signed (v1.4.4). Once, on the machine that builds firmware:
+
+```bash
+python3 tools/ota.py --keygen
+```
+
+That makes an ECDSA P-256 key in `~/.config/agentdeck/ota_signing_key.pem` (mode 600, keep it private) and writes its public half to `firmware/src/app/ota_pubkey.h`, which is built into the firmware. Flash that build over USB once. From then on the device only offers images signed with that key, and the version it shows is part of what's signed. An older version is shown in red and installs only with the 1 s hold on Install. Losing the key means the next update goes over USB.
+
+`ota.py` reads the device URL and token from `~/.agentdeck/config.json` (or `--url` and `AGENTDECK_TOKEN`), uploads the image with its MD5 and signature, and waits. The device beeps and asks **"Install firmware X?"**. Press **Y** or hold **Install** within 2 minutes; **N**, Cancel, or no answer discards it. Approvals that arrive meanwhile are shown on top of the prompt.
 
 After installing, the device restarts into the new version. It keeps it once it has run for 30 s with Wi-Fi (or 90 s without). If the new version crashes, hangs or restarts before then, the device returns to the previous version by itself, shows "Update to X failed; back on Y", and `ota.py` reports `ROLLED BACK`.
 
-The first OTA-capable firmware (1.0.0) must be flashed over USB once.
+The first OTA-capable firmware (1.0.0), and the first with your update key (1.4.4), must be flashed over USB once.
 
 ## HTTP API
 
-Port 8080, JSON. Every request except `GET /api/v1/health` needs `Authorization: Bearer <pairing token>`; a missing or wrong token gets 401. Bodies over 8 KB get 413, malformed JSON gets 400.
+Port 8080, JSON. Since v1.4.4 every request except `GET /api/v1/health` and the legacy `/status` is signed with the pairing token instead of carrying it, so the token never crosses your network:
+
+```
+Authorization: AgentDeck ts=<unix time>,nonce=<16 hex>,sig=<hex HMAC-SHA256(token, METHOD\npath\nts\nnonce\nsha256hex(body))>
+```
+
+A wrong signature, a reused nonce or a time more than 2 minutes off gets 401 (`Bearer` is no longer accepted). An allow or deny answer to `GET /api/v1/approvals/{id}` carries `X-AgentDeck-Sig: HMAC-SHA256(token, "decision\n" + id + "\n" + decision + "\n" + nonce)` for that request's nonce, and the hook ignores an answer without it. `sign_request` in `host/agentdeck_hook.py` does the signing for the tools. The API refuses phones on the Wi-Fi sign-in pass-through (403). Bodies over 8 KB get 413, malformed JSON gets 400.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/v1/health` | Version, uptime, heap, PSRAM, RSSI, battery, SD, last reset reason, boot partition, OTA state. No token needed. |
+| GET | `/api/v1/health` | Without a signature: `{"ok","version","api"}`. Signed: version, uptime, heap, PSRAM, RSSI, battery, SD, last reset reason, boot partition, OTA state, stack and loop timing. |
 | POST | `/api/v1/events` | Hook event: `{"session_id","project","event","tool"?,"message"?,"host"?}`. |
 | GET | `/api/v1/sessions` | All sessions. |
 | DELETE | `/api/v1/sessions/{id}` | Remove a session. |
-| POST | `/api/v1/approvals` | `{"session_id","project","tool","summary","detail","timeout_s"}` → 201 `{"id"}`. |
+| POST | `/api/v1/approvals` | `{"session_id","project","tool","summary","detail","timeout_s","hidden_bytes"?}` → 201 `{"id"}`. `hidden_bytes` > 0 disables Allow on the device. |
 | GET | `/api/v1/approvals/{id}?wait=25` | Long-poll for `{"decision": "pending" \| "allow" \| "deny" \| "expired" \| "cancelled"}`. |
 | DELETE | `/api/v1/approvals/{id}` | Cancel (answered in the terminal instead). |
-| POST | `/api/v1/ota` | Raw `firmware.bin`, headers `X-Firmware-Version`, `X-Firmware-MD5`. 202 when it's stored and waiting for confirmation. |
+| POST | `/api/v1/ota` | Raw `firmware.bin`, headers `X-Firmware-Version`, `X-Firmware-MD5`, `X-Firmware-Signature`. 202 when it's stored; the device checks the signature, then asks. |
 | GET | `/api/v1/ota` | `idle`, `receiving`, `awaiting_confirmation`, `installing`, `declined` or `failed` (with `reason`). |
 | POST/GET | `/status` | Legacy Pi Zero format `{"state","text","source"}`, no token. Can be turned off in Settings. |
 
@@ -260,9 +278,7 @@ curl http://agentdeck.local:8080/api/v1/health
 ```
 
 ```bash
-curl -H "Authorization: Bearer $AGENTDECK_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"session_id":"demo","project":"demo","event":"UserPromptSubmit","host":"laptop"}' \
-  http://agentdeck.local:8080/api/v1/events
+python3 host/agentdeck_hook.py check
 ```
 
 `AGENTDECK_TOKEN=... tools/smoke.sh` checks every endpoint, and `tools/simulate.py` drives fake sessions.

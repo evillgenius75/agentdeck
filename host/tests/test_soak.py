@@ -24,6 +24,19 @@ HEALTH = {"version": "1.0.0", "uptime_s": 3600, "free_heap": 150000, "min_free_h
           "pending_approvals": 0, "hub": "connected"}
 
 
+
+def authorized(a, method, path, body):
+    """The device's v1.4.4 HMAC check (or Bearer, as the hub takes)."""
+    import agentdeck_hook
+    a = a or ""
+    if a == "Bearer " + TOKEN:
+        return True
+    if not a.startswith("AgentDeck "):
+        return False
+    f = dict(kv.split("=", 1) for kv in a[len("AgentDeck "):].split(","))
+    raw = json.dumps(body).encode() if body is not None else b""
+    return agentdeck_hook.sign_request(TOKEN, method, path.split("?")[0], raw, ts=f["ts"], nonce=f["nonce"])[0] == a
+
 class FakeDeck:
     def __init__(self):
         self.requests = []   # (method, path, auth, body)
@@ -43,7 +56,7 @@ class FakeDeck:
                     deck.requests.append((method, self.path, self.headers.get("Authorization"), body))
                 if method == "GET" and self.path == "/api/v1/health":
                     return self._send(200, HEALTH)
-                if self.headers.get("Authorization") != "Bearer " + TOKEN:
+                if not authorized(self.headers.get("Authorization"), method, self.path, body):
                     return self._send(401, {"error": "unauthorized"})
                 if method == "GET" and self.path == "/api/v1/device-health":
                     return self._send(200, {"age_s": deck.health_age, "health": HEALTH})
@@ -133,7 +146,7 @@ def test_events_three_sessions_cycle_with_soak_host(deck, tmp_path):
     for sid in ("soak-1", "soak-2", "soak-3"):
         events = {b["event"] for b in posts if b["session_id"] == sid}
         assert {"SessionStart", "PreToolUse", "Notification", "Stop", "SessionEnd"} <= events
-    assert all(a == "Bearer " + TOKEN for m, p, a, b in deck.requests)
+    assert all(a.startswith("AgentDeck ") and TOKEN not in a for m, p, a, b in deck.requests)   # signed
 
 
 def test_approval_created_then_cancelled_never_decided(deck, tmp_path):

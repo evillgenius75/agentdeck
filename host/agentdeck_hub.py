@@ -175,6 +175,9 @@ class Hub:
         req = {"session_id": sid[:LIMITS["session_id"]], "tool": tool[:LIMITS["tool"]]}
         for k in ("project", "host", "summary", "detail"):
             req[k] = _clip(body.get(k), LIMITS[k]) or ""
+        hb = body.get("hidden_bytes")   # v1.4.4 (S-4): the device won't allow what it can't show
+        if isinstance(hb, int) and not isinstance(hb, bool) and hb > 0:
+            req["hidden_bytes"] = min(hb, 1 << 30)
         with self.cond:
             now = self.clock()
             self._tick(now)

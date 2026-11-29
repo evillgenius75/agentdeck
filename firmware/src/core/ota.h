@@ -55,4 +55,13 @@ struct OtaSelfCheck {
 };
 bool otaHealthy(uint32_t uptimeMs, bool wifiConnected, const OtaSelfCheck& check);
 
+// v1.4.4 (audit SEC-2): network updates are signed. tools/ota.py signs, with
+// ECDSA P-256 / SHA-256, this message, so the version label shown on the
+// device is the signer's, not the uploader's:
+//   "agentdeck-ota\n" + version + "\n" + sha256hex(image)
+bool otaSignedMessage(const char* version, const char* imageSha256Hex, char* out, size_t cap);
+// Numeric compare of dotted versions ("1.4.10" > "1.4.9"); anything after the
+// numbers ("-bad") is ignored. -1, 0 or 1.
+int compareVersions(const char* a, const char* b);
+
 }  // namespace core

@@ -2,6 +2,8 @@
 
 #include "session_store.h"  // copyStr
 
+#include <stdio.h>
+
 namespace core {
 
 const char* otaStateName(OtaState s) {
@@ -52,6 +54,25 @@ void OtaFlow::tick(uint32_t now) {
 bool otaHealthy(uint32_t uptimeMs, bool wifiConnected, const OtaSelfCheck& check) {
   if (!check.apiUp || check.loops < kOtaMinLoops || check.loopMaxMs >= kOtaMaxLoopMs) return false;
   return (wifiConnected && uptimeMs >= kOtaHealthyWifiMs) || uptimeMs >= kOtaHealthyAnyMs;
+}
+
+bool otaSignedMessage(const char* version, const char* imageSha256Hex, char* out, size_t cap) {
+  int n = snprintf(out, cap, "agentdeck-ota\n%s\n%s", version ? version : "", imageSha256Hex ? imageSha256Hex : "");
+  return n > 0 && (size_t)n < cap;
+}
+
+int compareVersions(const char* a, const char* b) {
+  for (int i = 0; i < 4; i++) {
+    unsigned long x = 0, y = 0;
+    while (a && *a >= '0' && *a <= '9') x = x * 10 + (unsigned long)(*a++ - '0');
+    while (b && *b >= '0' && *b <= '9') y = y * 10 + (unsigned long)(*b++ - '0');
+    if (x != y) return x < y ? -1 : 1;
+    bool moreA = a && *a == '.', moreB = b && *b == '.';
+    if (!moreA && !moreB) return 0;
+    if (moreA) a++;
+    if (moreB) b++;
+  }
+  return 0;
 }
 
 }  // namespace core

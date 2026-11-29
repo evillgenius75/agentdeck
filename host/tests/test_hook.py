@@ -24,7 +24,9 @@ class FakeDeck:
     """Minimal AgentDeck API: records requests; approvals resolve to `decision`
     after `decide_after` seconds ("pending" never resolves)."""
 
-    def __init__(self, decision="allow", decide_after=0.2, create_status=201, message=None):
+    def __init__(self, decision="allow", decide_after=0.2, create_status=201, message=None, sign="good"):
+        self.sign = sign            # "good", "none", "bad" or "replay" (v1.4.4 decision signatures)
+        self.old_nonce = None
         self.decision = decision
         self.message = message
         self.decide_after = decide_after
@@ -38,21 +40,44 @@ class FakeDeck:
             def log_message(self, *a):
                 pass
 
-            def _send(self, code, obj=None):
+            def _send(self, code, obj=None, sig=None):
                 data = json.dumps(obj).encode() if obj is not None else b""
                 self.send_response(code)
+                if sig:
+                    self.send_header("X-AgentDeck-Sig", sig)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
-            def _auth(self):
-                return self.headers.get("Authorization") == "Bearer " + TOKEN
+            def _auth(self, raw=b""):
+                """v1.4.4: check the HMAC request signature like the device does."""
+                a = self.headers.get("Authorization") or ""
+                if a == "Bearer " + TOKEN:          # hub targets (TLS) still use Bearer
+                    self.nonce = None
+                    return True
+                if not a.startswith("AgentDeck "):
+                    return False
+                f = dict(kv.split("=", 1) for kv in a[len("AgentDeck "):].split(","))
+                want, _ = hook.sign_request(TOKEN, self.command, self.path.split("?")[0], raw,
+                                            ts=f["ts"], nonce=f["nonce"])
+                self.nonce = f["nonce"]
+                return want == a
+
+            def _decision_sig(self, decision):
+                if deck.sign == "none" or self.nonce is None:
+                    return None
+                if deck.sign == "bad":
+                    return hook.decision_sig("wrong-token", "abc123", decision, self.nonce)
+                if deck.sign == "replay":
+                    return hook.decision_sig(TOKEN, "abc123", decision, "0123456789abcdef")
+                return hook.decision_sig(TOKEN, "abc123", decision, self.nonce)
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = json.loads(raw or b"{}")
                 deck.requests.append(("POST", self.path, body))
-                if not self._auth():
+                if not self._auth(raw):
                     return self._send(401)
                 if self.path == "/api/v1/approvals":
                     if deck.create_status != 201:
@@ -78,7 +103,7 @@ class FakeDeck:
                             resp = {"id": "abc123", "decision": deck.decision}
                             if deck.message is not None:
                                 resp["message"] = deck.message
-                            return self._send(200, resp)
+                            return self._send(200, resp, self._decision_sig(deck.decision))
                         if time.monotonic() >= end:
                             return self._send(200, {"id": "abc123", "decision": "pending"})
                         time.sleep(0.02)
@@ -100,6 +125,9 @@ class FakeDeck:
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
+    # v1.4.4: the hook ignores AGENTDECK_* env, so tests point it at a config
+    # file the way the installed hook's --config does.
+    monkeypatch.setattr(hook, "CONFIG_OVERRIDE", str(tmp_path / "config.json"))
     monkeypatch.setenv("AGENTDECK_CONFIG", str(tmp_path / "config.json"))
     monkeypatch.delenv("AGENTDECK_URL", raising=False)
     monkeypatch.delenv("AGENTDECK_TOKEN", raising=False)
@@ -107,8 +135,13 @@ def env(tmp_path, monkeypatch):
 
 
 def use(monkeypatch, url, token=TOKEN):
-    monkeypatch.setenv("AGENTDECK_URL", url)
-    monkeypatch.setenv("AGENTDECK_TOKEN", token)
+    path = hook.CONFIG_OVERRIDE
+    cfg = {}
+    if os.path.exists(path):
+        cfg = json.load(open(path))
+    cfg["targets"] = [{"url": url, "token": token}]
+    with open(path, "w") as f:
+        json.dump(cfg, f)
 
 
 def perm_event(tool="Bash", tool_input=None):
@@ -232,8 +265,8 @@ def test_expired_or_cancelled_gives_no_decision(env, monkeypatch, decision):
 def test_timeout_gives_no_decision_and_cancels(env, monkeypatch):
     deck = FakeDeck(decision="pending")
     try:
-        use(monkeypatch, deck.url)
         (env / "config.json").write_text(json.dumps({"approval_timeout_s": 1}))
+        use(monkeypatch, deck.url)
         monkeypatch.setattr(hook, "POLL_WAIT_S", 1)
         monkeypatch.setattr(hook, "MIN_APPROVAL_TIMEOUT_S", 1)
         monkeypatch.setattr(hook, "APPROVAL_GRACE_S", 0)
@@ -243,6 +276,69 @@ def test_timeout_gives_no_decision_and_cancels(env, monkeypatch):
         assert any(r[0] == "DELETE" for r in deck.requests)
     finally:
         deck.close()
+
+
+@pytest.mark.parametrize("sign", ["none", "bad", "replay"])
+def test_unsigned_or_forged_decision_is_no_decision(env, monkeypatch, sign):
+    """S-3: a LAN answer without the device's HMAC over this request's nonce
+    (missing, wrong key, or replayed from another request) is ignored."""
+    deck = FakeDeck(decision="allow", sign=sign)
+    try:
+        use(monkeypatch, deck.url)
+        assert run(perm_event()) == ""
+        assert any(r[0] == "DELETE" for r in deck.requests)
+    finally:
+        deck.close()
+
+
+def test_lan_requests_never_carry_the_token(env, monkeypatch):
+    seen = []
+    deck = FakeDeck(decision="deny")
+    try:
+        use(monkeypatch, deck.url)
+        orig = hook.sign_request
+        monkeypatch.setattr(hook, "sign_request", lambda *a, **k: seen.append(orig(*a, **k)) or seen[-1])
+        assert "deny" in run(perm_event())
+        assert seen and all(TOKEN not in h for h, _ in seen)
+    finally:
+        deck.close()
+
+
+def test_env_overrides_ignored_by_the_hook(env, monkeypatch):
+    """SEC-9: a project's env can't point the hook at another server."""
+    deck = FakeDeck(decision="allow")
+    try:
+        monkeypatch.setenv("AGENTDECK_URL", deck.url)
+        monkeypatch.setenv("AGENTDECK_TOKEN", TOKEN)
+        assert run(perm_event()) == ""          # no config file: nothing configured
+        assert deck.requests == []
+        assert hook.load_config()["targets"][0]["url"] == deck.url   # the CLI still honours it
+    finally:
+        deck.close()
+
+
+def test_hidden_bytes_reported_when_detail_is_cut(env, monkeypatch):
+    deck = FakeDeck(decision="deny")
+    try:
+        use(monkeypatch, deck.url)
+        run(perm_event(tool_input={"command": "echo hi; " + "x" * 3000}))
+        body = next(r[2] for r in deck.requests if r[1] == "/api/v1/approvals")
+        assert body["hidden_bytes"] > 1900 and len(body["detail"].encode()) <= hook.DETAIL_MAX_BYTES
+        deck.requests.clear()
+        run(perm_event())
+        body = next(r[2] for r in deck.requests if r[1] == "/api/v1/approvals")
+        assert "hidden_bytes" not in body
+    finally:
+        deck.close()
+
+
+def test_signature_vector():
+    """Shared with the firmware's native test (test_core: test_lan_hmac_vector)."""
+    h, n = hook.sign_request("k" * 32, "post", "/api/v1/approvals", b'{"a":1}', ts=1795980000, nonce="00112233aabbccdd")
+    assert n == "00112233aabbccdd"
+    print(h)
+    assert h.startswith("AgentDeck ts=1795980000,nonce=00112233aabbccdd,sig=")
+    assert hook.decision_sig("k" * 32, "abc", "allow", "00112233aabbccdd") == hook.decision_sig("k" * 32, "abc", "allow", "00112233aabbccdd")
 
 
 def test_unreachable_device_no_decision_fast(env, monkeypatch):
@@ -306,9 +402,9 @@ def test_garbage_stdin_is_safe(env, monkeypatch):
 def test_sigterm_sends_delete_and_no_output(env):
     deck = FakeDeck(decision="pending")
     try:
-        e = dict(os.environ, AGENTDECK_URL=deck.url, AGENTDECK_TOKEN=TOKEN,
-                 AGENTDECK_CONFIG=str(env / "config.json"))
-        p = subprocess.Popen([sys.executable, HOOK], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e)
+        (env / "config.json").write_text(json.dumps({"targets": [{"url": deck.url, "token": TOKEN}]}))
+        p = subprocess.Popen([sys.executable, HOOK, "--config", str(env / "config.json")],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         p.stdin.write(json.dumps(perm_event()).encode())
         p.stdin.close()
         deadline = time.monotonic() + 5

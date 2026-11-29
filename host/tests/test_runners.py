@@ -288,6 +288,17 @@ def test_project_area_lists_subfolders(tmp_path):
     assert t.project_dir("..") is None and t.project_dir("README.md") is None
 
 
+def test_project_area_skips_symlinks(tmp_path):
+    """SEC-11: a link inside an area (to ~ or /) is not a task target."""
+    import agentdeck_tasks
+    area = tmp_path / "code"
+    (area / "real").mkdir(parents=True)
+    (area / "home").symlink_to(tmp_path)
+    (area / "root").symlink_to("/")
+    t = agentdeck_tasks.Tasks({"project_roots": [str(area)]}, lambda: "claude", dict, os.devnull)
+    assert sorted(t.projects()) == ["real"]
+
+
 def test_new_folder_in_area_reaches_the_hub(env, monkeypatch):
     area = env.dir / "code"
     (area / "one").mkdir(parents=True)

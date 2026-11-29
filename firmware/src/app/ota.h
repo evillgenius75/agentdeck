@@ -18,16 +18,22 @@ namespace ota {
 void begin();  // boot: notice a finished update or a rollback
 
 // HTTP side. start() returns false (and fills err) if it can't take the upload.
-bool uploadStart(size_t total, const char* version, const char* md5hex, char* err, size_t errLen);
+// v1.4.4 (SEC-2): `sigB64` is the base64 DER ECDSA signature from
+// tools/ota.py over core::otaSignedMessage(version, sha256(image)); an image
+// that doesn't verify against the built-in public key is never offered.
+bool uploadStart(size_t total, const char* version, const char* md5hex, const char* sigB64, char* err,
+                 size_t errLen);
 bool uploadChunk(const uint8_t* data, size_t len);
 void uploadFinish();                  // all bytes received: verify
 void uploadAbort(const char* reason);  // connection dropped etc.
+bool verifying();                     // v1.4.4: all bytes in, signature check running
 
 core::OtaState state();
 void info(char* version, size_t vlen, size_t* bytes, char* reason, size_t rlen);
 
 // UI side.
 bool waiting();                         // prompt should be shown
+bool olderThanRunning();                // v1.4.4: a downgrade: Install needs the 1 s hold, no key
 uint32_t waitingSinceMs();
 bool confirm(core::DecidedVia via);     // install + restart soon
 void decline(core::DecidedVia via);
