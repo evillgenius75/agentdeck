@@ -216,7 +216,7 @@ class Hub:
             return 200, a.public(now)
 
     # ---- plan usage limits (v1.4, from the AgentDeck status line helper) ----
-    def put_usage(self, body, source=None):
+    def put_usage(self, body, source=None, merge=False):
         """{"host"?, "rate_limits": {"five_hour": {"used_percentage", "resets_at"}, ...}}"""
         if not isinstance(body, dict) or not isinstance(body.get("rate_limits"), dict):
             return 400, {"error": "rate_limits required"}
@@ -232,9 +232,16 @@ class Hub:
                             "resets_at": int(reset) if isinstance(reset, (int, float)) and not isinstance(reset, bool) else 0})
         if not windows:
             return 400, {"error": "no usable windows"}
+        merge = merge or body.get("partial") is True
         host = source or body.get("host")
         host = host[:31] if isinstance(host, str) else ""
         with self.cond:
+            if merge and self.usage is not None:
+                # claude -p reports only the 5-hour and weekly windows: keep
+                # the status line's per-model windows alongside them.
+                have = {w["name"] for w in windows}
+                windows += [w for w in self.usage[2] if w["name"] not in have]
+                windows.sort(key=lambda w: w["name"])
             self.usage = (self.clock(), host, windows[:8])
             self.usage_seq += 1
             self.cond.notify_all()

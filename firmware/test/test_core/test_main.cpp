@@ -21,6 +21,7 @@
 #include "core/wav.h"
 #include "core/session_store.h"
 #include "core/runners.h"
+#include "core/taskreply.h"
 
 using namespace core;
 
@@ -1270,6 +1271,63 @@ static void test_runners_malformed() {
   TEST_ASSERT_EQUAL(0, parseRunners("{\"runners\":[{\"name\":\"a\"}]}", 26, r, 0));
 }
 
+// ---- v1.4.2 task replies ----------------------------------------------------
+static void test_reply_piece_parse() {
+  const char* j =
+      "{\"id\":\"x\",\"project\":\"web\",\"prompt\":\"fix it\",\"model\":\"haiku\",\"state\":\"done\","
+      "\"runner\":\"laptop\",\"total\":10,\"offset\":0,\"next\":5,\"text\":\"caf\\u00e9\"}";
+  core::ReplyPiece m;
+  char text[16];
+  size_t n = 0;
+  TEST_ASSERT_TRUE(core::parseReplyPiece(j, strlen(j), m, text, sizeof(text), n));
+  TEST_ASSERT_EQUAL_STRING("x", m.id);
+  TEST_ASSERT_EQUAL_STRING("web", m.project);
+  TEST_ASSERT_EQUAL_STRING("laptop", m.runner);
+  TEST_ASSERT_EQUAL_STRING("fix it", m.prompt);
+  TEST_ASSERT_EQUAL_UINT32(10, m.total);
+  TEST_ASSERT_EQUAL_UINT32(5, m.next);
+  TEST_ASSERT_EQUAL_STRING("caf\xc3\xa9", text);
+  TEST_ASSERT_EQUAL(5, (int)n);
+  // Truncated to fit, never mid-character: "caf" + 2-byte e-acute into 5 bytes -> "caf".
+  char small[5];
+  TEST_ASSERT_TRUE(core::parseReplyPiece(j, strlen(j), m, small, sizeof(small), n));
+  TEST_ASSERT_EQUAL_STRING("caf", small);
+}
+
+static void test_reply_piece_malformed() {
+  core::ReplyPiece m;
+  char text[16];
+  size_t n = 9;
+  const char* bad[] = {"", "nope", "[]", "{\"total\":1,\"offset\":0}", "{\"total\":4,\"offset\":3,\"next\":2}",
+                       "{\"total\":4,\"offset\":0,\"next\":5}", "{\"total\":-1,\"offset\":0,\"next\":0}"};
+  for (const char* j : bad) TEST_ASSERT_FALSE(core::parseReplyPiece(j, strlen(j), m, text, sizeof(text), n));
+  TEST_ASSERT_EQUAL(0, (int)n);
+}
+
+static void test_reply_pages() {
+  // Breaks after a newline in the page's last quarter.
+  const char* a = "aaaaaaa\nbbbbbbbbbbbbbbbb";
+  TEST_ASSERT_EQUAL(8, (int)core::replyPageEnd(a, strlen(a), 0, 10));
+  // No newline: hard cut, but never inside a UTF-8 character (\xc3\xa9 at 9..10).
+  const char* b = "abcdefghi\xc3\xa9xyz";
+  TEST_ASSERT_EQUAL(9, (int)core::replyPageEnd(b, strlen(b), 0, 10));
+  TEST_ASSERT_EQUAL((int)strlen(b), (int)core::replyPageEnd(b, strlen(b), 9, 10));
+  TEST_ASSERT_EQUAL(2, (int)core::replyPageCount(b, strlen(b), 10));
+  TEST_ASSERT_EQUAL(1, (int)core::replyPageCount("", 0, 10));
+  // Pages tile the whole text.
+  char big[1000];
+  for (int i = 0; i < 999; i++) big[i] = (i % 37 == 36) ? '\n' : 'x';
+  big[999] = 0;
+  size_t at = 0, pages = 0;
+  while (at < 999) {
+    size_t e = core::replyPageEnd(big, 999, at, 100);
+    TEST_ASSERT_TRUE(e > at && e - at <= 100);
+    at = e;
+    pages++;
+  }
+  TEST_ASSERT_EQUAL((int)pages, (int)core::replyPageCount(big, 999, 100));
+}
+
 int main() {
   UNITY_BEGIN();
   RUN_TEST(test_relay_config_round_trip);
@@ -1357,5 +1415,8 @@ int main() {
   RUN_TEST(test_runners_skip_offline_and_invalid);
   RUN_TEST(test_runners_caps_and_truncation);
   RUN_TEST(test_runners_malformed);
+  RUN_TEST(test_reply_piece_parse);
+  RUN_TEST(test_reply_piece_malformed);
+  RUN_TEST(test_reply_pages);
   return UNITY_END();
 }

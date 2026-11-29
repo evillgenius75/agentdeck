@@ -22,4 +22,11 @@ void flush();
 // oldest first, after the card is released.
 bool load(const char* id, void (*cb)(core::ChatKind k, const char* text));
 
+// v1.4.2: a finished task's full reply, kept on the card so it can be reread
+// without the network (/agentdeck/replies/<task id>.txt: title line, then text).
+bool saveReply(const char* id, const char* title, const char* text, size_t len);
+// Loads into title/text (NUL-terminated, text truncated to textCap-1). Returns
+// the text length, or -1 if there's no saved reply.
+long loadReply(const char* id, char* title, size_t titleCap, char* text, size_t textCap);
+
 }  // namespace chatlog

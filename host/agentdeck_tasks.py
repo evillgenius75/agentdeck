@@ -28,6 +28,8 @@ MAX_RUNNING = 2
 TASK_TIMEOUT_S = 30 * 60
 MAX_PROMPT_CHARS = 2000
 KEEP_FINISHED = 10
+MAX_REPLY_BYTES = 64 * 1024       # v1.4.2: the whole reply (UTF-8), read on the device page by page
+REPLY_PAGE_BYTES = 4096
 APPROVAL_TIMEOUT_S = 120          # a task can wait longer for you than a terminal session
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,39}$")   # v1.4: an alias (haiku) or a full model id
@@ -53,6 +55,79 @@ def area_name(folder):
     letters, digits, . _ - become "-", runs collapse, at most 32 long."""
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", folder).strip("-.")[:32].rstrip("-.")
     return name if name and NAME_RE.match(name) else None
+
+
+def usage_from_rate_event(event):
+    """v1.4.2: claude -p's stream-json `rate_limit_event` -> the hub's
+    rate_limits shape ({"five_hour": {"used_percentage", "resets_at"}, ...}),
+    or None. utilization is 0..1."""
+    if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+        return None
+    info = event.get("rate_limit_info")
+    wins = info.get("unifiedWindows") if isinstance(info, dict) else None
+    if not isinstance(wins, dict):
+        return None
+    out = {}
+    for name, w in wins.items():
+        if not isinstance(name, str) or not isinstance(w, dict):
+            continue
+        u = w.get("utilization")
+        if isinstance(u, bool) or not isinstance(u, (int, float)):
+            continue
+        win = {"used_percentage": max(0.0, min(100.0, u * 100.0))}
+        r = w.get("resetsAt")
+        if isinstance(r, (int, float)) and not isinstance(r, bool):
+            win["resets_at"] = int(r)
+        out[name] = win
+    return out or None
+
+
+def parse_output(out):
+    """claude -p stdout -> (result event or {}, latest rate_limits or None).
+    Accepts stream-json (one event per line) or a single json object."""
+    res, limits = {}, None
+    text = (out or b"").decode("utf-8", errors="replace") if isinstance(out, bytes) else (out or "")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "result":
+            res = ev
+        u = usage_from_rate_event(ev)
+        if u:
+            limits = u
+    return res, limits
+
+
+def clip_utf8(text, limit):
+    """`text` cut to at most `limit` UTF-8 bytes, never mid-character."""
+    data = str(text or "").encode("utf-8")
+    if len(data) <= limit:
+        return str(text or "")
+    return data[:limit].decode("utf-8", errors="ignore")
+
+
+def reply_page(meta, reply, offset):
+    """One page of a stored reply: at most REPLY_PAGE_BYTES of UTF-8, never
+    cutting a character. `offset` counts bytes. -> (status, body)."""
+    data = (reply or "").encode("utf-8")
+    if not isinstance(offset, int) or offset < 0 or offset > len(data):
+        return 400, {"error": "bad offset"}
+    end = min(len(data), offset + REPLY_PAGE_BYTES)
+    while end < len(data) and (data[end] & 0xC0) == 0x80:   # back off a continuation byte
+        end -= 1
+    body = dict(meta)
+    if offset:
+        body.pop("prompt", None)   # only the first piece carries it
+    body.update({"total": len(data), "offset": offset, "next": end,
+                 "text": data[offset:end].decode("utf-8", errors="replace")})
+    return 200, body
 
 
 def hook_settings(python, hook_path):
@@ -81,7 +156,8 @@ def finish_event(task, host):
 
 
 class Task:
-    __slots__ = ("id", "project", "prompt", "started", "state", "summary", "proc", "stop_requested", "model")
+    __slots__ = ("id", "project", "prompt", "started", "state", "summary", "proc", "stop_requested", "model",
+                 "reply")
 
     def __init__(self, tid, project, prompt, now, model=None):
         self.id = tid
@@ -91,6 +167,7 @@ class Task:
         self.started = now
         self.state = "running"   # running | done | failed | stopped | timed_out
         self.summary = ""
+        self.reply = ""
         self.proc = None
         self.stop_requested = False
 
@@ -101,8 +178,9 @@ class Task:
 
 class Tasks:
     def __init__(self, cfg, claude_path, base_env, hook_config_path, hook_path=None,
-                 python=sys.executable, clock=time.monotonic, on_finish=None, host=None):
+                 python=sys.executable, clock=time.monotonic, on_finish=None, host=None, on_usage=None):
         self.cfg = cfg
+        self.on_usage = on_usage            # callable(rate_limits): v1.4.2 usage ring refresh
         self.host = host                    # card host for this machine's tasks (runner name)
         self.on_finish = on_finish          # callable(task): post the card's final state
         self.claude_path = claude_path      # callable -> path
@@ -164,7 +242,7 @@ class Tasks:
         os.replace(tmp, self.hook_config_path)
 
     def command(self, session_id, prompt, model=None):
-        args = [self.claude_path(), "-p", "--output-format", "json"]
+        args = [self.claude_path(), "-p", "--output-format", "stream-json", "--verbose"]
         if model:
             assert MODEL_RE.match(model)
             args += ["--model", model]
@@ -235,6 +313,18 @@ class Tasks:
                 self._kill(t.proc)
             return 200, t.public(self.clock())
 
+    def reply(self, tid, offset=0):
+        """v1.4.2: a page of a finished task's full reply."""
+        if not isinstance(tid, str) or not UUID_RE.match(tid):
+            return 404, {"error": "no such task"}
+        with self.lock:
+            t = self.tasks.get(tid)
+            if t is None:
+                return 404, {"error": "no such task"}
+            meta = {"id": t.id, "project": t.project, "prompt": t.prompt, "model": t.model, "state": t.state}
+            reply = t.reply
+        return reply_page(meta, reply, offset)
+
     # ---- internals ----
     def _prune(self):
         done = sorted((t for t in self.tasks.values() if t.state != "running"), key=lambda t: t.started)
@@ -249,7 +339,7 @@ class Tasks:
             pass
 
     def _watch(self, task):
-        state, summary = "failed", ""
+        state, summary, reply, limits = "failed", "", "", None
         try:
             out, err = task.proc.communicate(timeout=TASK_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -264,22 +354,25 @@ class Tasks:
                 out, err = b"", b""
             state = "timed_out"
         else:
-            try:
-                res = json.loads(out or b"{}")
-            except ValueError:
-                res = {}
-            text = res.get("result") if isinstance(res, dict) else None
-            if isinstance(res, dict) and res.get("subtype") == "success" and not res.get("is_error"):
+            res, limits = parse_output(out)
+            text = res.get("result")
+            if res.get("subtype") == "success" and not res.get("is_error"):
                 state = "done"
-            summary = " ".join(str(text or "").split())[:200]
+            reply = clip_utf8(text, MAX_REPLY_BYTES)
+            summary = " ".join(reply.split())[:200]
             if not summary and state != "done":
                 tail = (err or b"").decode(errors="replace").strip().splitlines()[-1:] or [""]
                 summary = tail[0][:200]
         with self.lock:
             if task.stop_requested:
                 state = "stopped"
-            task.state, task.summary = state, summary
+            task.state, task.summary, task.reply = state, summary, reply
             self._prune()
+        if limits and self.on_usage:
+            try:
+                self.on_usage(limits)
+            except Exception:
+                pass
         if self.on_finish:
             try:
                 self.on_finish(task)

@@ -257,6 +257,7 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 - FR-13.1 Any computer can take tasks by running `agentdeck_runner.py`, which keeps an outbound connection to the hub with a runner token and reports its own project allow-list. The relay's machine is a built-in runner. `/task` lists online runners (skipping the choice when only one is online), then that runner's projects; `POST /v1/tasks` without `runner` still runs on the relay's machine.
 - FR-13.2 A runner token can post events and create/poll/cancel approvals (its tasks' hook uses it), hold its runner stream and report on its own tasks only. It can't read the device stream, decide approvals or start tasks.
 - FR-13.3 The hub closes a remote task's card itself when the runner reports the end. A start the runner doesn't acknowledge within 15 s, or a task whose runner stays offline for 2 minutes, closes as an error naming the machine.
+- FR-13.4 (v1.4.2) The relay and runners keep a task's whole reply (up to 64 KB; the last 10 tasks, in memory) and the device token can read it in 4 KB pieces (`GET /v1/tasks/{id}/reply?offset=N`). R on a finished card opens a paged reader; a fully loaded reply is saved to SD.
 
 ### FR-14 Model choice (added in v1.4)
 
@@ -267,6 +268,7 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 
 - FR-15.1 `agentdeck_statusline.py`, installed as the Claude Code status line when none is set, forwards the status line's `rate_limits` to the hub at most once a minute (detached, never delaying the terminal). The hub keeps the latest and streams it to the device.
 - FR-15.2 The status bar shows a ring for the current-session percentage (green/amber/red at 70/90%); a tap or U shows every window with its reset time and the data's age and source. Crossing 90% shows one warning.
+- FR-15.3 (v1.4.2) The relay and runners also forward the limits `claude -p` reports (`rate_limit_event` in stream-json) after every device chat and task, merged with any per-model windows the status line sent.
 
 ## Host integration (Claude Code)
 

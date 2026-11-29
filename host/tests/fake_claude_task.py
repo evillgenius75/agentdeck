@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in for `claude -p --output-format json` in task tests."""
+"""Stand-in for `claude -p --output-format stream-json --verbose` in task tests."""
 import json, os, sys, time
 log = os.environ.get("FAKE_TASK_LOG")
 if log:
@@ -16,5 +16,11 @@ if mode == "fail":
     sys.stderr.write("something broke\n")
     print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": ""}))
     sys.exit(1)
-print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
-                  "result": "Added a test for X.\nAll   tests pass."}))
+print(json.dumps({"type": "system", "subtype": "init"}))
+print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+    "five_hour": {"utilization": 0.25, "resetsAt": 1795984800},
+    "seven_day": {"utilization": 0.42, "resetsAt": 1796101200}}}}))
+reply = "Added a test for X.\nAll   tests pass."
+if mode == "long":   # ~20 KB with multi-byte characters, so pages must not split them
+    reply = "".join("Line %03d: caf\u00e9 \u2713 detail detail detail detail detail\n" % i for i in range(300))
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply}))

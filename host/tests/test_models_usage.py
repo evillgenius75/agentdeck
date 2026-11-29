@@ -183,3 +183,94 @@ def test_installer_statusline_only_when_none():
     ours = install.merge_statusline({}, cmd)
     assert install.remove_statusline(ours) == {}
     assert install.remove_statusline(mine) == mine
+
+
+# ---- v1.4.2: usage from claude -p, full task replies -------------------------------
+
+RATE_EVENT = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+    "five_hour": {"utilization": 0.01, "resetsAt": 1795984800, "status": "allowed"},
+    "seven_day": {"utilization": 0.42, "resetsAt": 1796101200}}}}
+
+
+def test_usage_from_rate_event():
+    assert tasks.usage_from_rate_event(RATE_EVENT) == {
+        "five_hour": {"used_percentage": 1.0, "resets_at": 1795984800},
+        "seven_day": {"used_percentage": 42.0, "resets_at": 1796101200}}
+    for bad in (None, {}, {"type": "result"}, {"type": "rate_limit_event"},
+                {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {"x": {"utilization": True}}}}):
+        assert tasks.usage_from_rate_event(bad) is None
+
+
+def test_parse_output_stream_and_single_json():
+    out = "\n".join([json.dumps({"type": "system"}), json.dumps(RATE_EVENT), "garbage",
+                     json.dumps({"type": "result", "subtype": "success", "result": "hi"})]).encode()
+    res, limits = tasks.parse_output(out)
+    assert res["result"] == "hi" and limits["seven_day"]["used_percentage"] == 42.0
+    assert tasks.parse_output(b'{"type":"result","result":"x"}')[0]["result"] == "x"
+    assert tasks.parse_output(b"") == ({}, None)
+
+
+def test_hub_merge_keeps_other_windows():
+    h = hubmod.Hub()
+    h.put_usage({"rate_limits": dict(LIMITS, seven_day_opus={"used_percentage": 5})}, "lap")
+    h.put_usage({"rate_limits": {"five_hour": {"used_percentage": 80}}}, "srv", merge=True)
+    w = {x["name"]: x["pct"] for x in h.usage_message(h.clock())["windows"]}
+    assert w == {"five_hour": 80, "seven_day": 37, "seven_day_opus": 5}
+    assert h.usage_message(h.clock())["host"] == "srv"
+    h.put_usage({"rate_limits": {"five_hour": {"used_percentage": 1}}}, "lap")   # status line: replaces
+    assert [x["name"] for x in h.usage_message(h.clock())["windows"]] == ["five_hour"]
+
+
+def wait_done(server, tid, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        t = server.relay.tasks.tasks.get(tid)
+        if t and t.state != "running":
+            return t
+        time.sleep(0.05)
+    raise AssertionError("task never finished")
+
+
+def test_task_refreshes_usage_and_keeps_reply(server):
+    code, body = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "go"})
+    assert code == 201
+    t = wait_done(server, body["id"])
+    assert "stream-json" in calls(server)[0]["argv"]
+    assert t.state == "done" and t.reply == "Added a test for X.\nAll   tests pass."
+    w = {x["name"]: x["pct"] for x in server.relay.hub.usage_message(time.monotonic())["windows"]}
+    assert w == {"five_hour": 25, "seven_day": 42}
+    code, page = call(server, "GET", "/v1/tasks/%s/reply" % body["id"], server.device)
+    assert code == 200 and page["text"] == t.reply and page["prompt"] == "go" and page["project"] == "web"
+    assert page["offset"] == 0 and page["next"] == page["total"]
+
+
+def test_long_reply_pages_on_utf8_boundaries(server, monkeypatch):
+    monkeypatch.setenv("FAKE_TASK_MODE", "long")
+    code, body = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "long"})
+    t = wait_done(server, body["id"])
+    assert len(t.summary) == 200 and len(t.reply.encode()) > 3 * tasks.REPLY_PAGE_BYTES
+    got, offset, pages = "", 0, 0
+    while True:
+        code, page = call(server, "GET", "/v1/tasks/%s/reply?offset=%d" % (body["id"], offset), server.device)
+        assert code == 200 and len(page["text"].encode()) <= tasks.REPLY_PAGE_BYTES
+        got += page["text"]
+        pages += 1
+        if page["next"] >= page["total"]:
+            break
+        offset = page["next"]
+    assert got == t.reply and pages >= 4
+
+
+def test_reply_route_errors_and_roles(server):
+    tid = "00000000-0000-4000-8000-000000000000"
+    assert call(server, "GET", "/v1/tasks/%s/reply" % tid, server.device)[0] == 404
+    assert call(server, "GET", "/v1/tasks/%s/reply" % tid, "H" * 32)[0] == 401
+    code, body = call(server, "POST", "/v1/tasks", server.device, {"project": "web", "prompt": "go"})
+    wait_done(server, body["id"])
+    assert call(server, "GET", "/v1/tasks/%s/reply?offset=99999" % body["id"], server.device)[0] == 400
+
+
+def test_clip_utf8():
+    assert tasks.clip_utf8("abé", 3) == "ab"
+    assert tasks.clip_utf8("abc", 10) == "abc"
+    assert tasks.clip_utf8(None, 4) == ""

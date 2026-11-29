@@ -9,7 +9,7 @@ are. The hub routes the device's task requests to the chosen runner:
                   GET  /api/v1/runner/stream            NDJSON:
                        {"type":"start","task_id","project","prompt"}
                        {"type":"stop","task_id"}   {"type":"ping"}
-                  POST /api/v1/runner/tasks/{id} {"state","summary"}
+                  POST /api/v1/runner/tasks/{id} {"state","summary","reply"?}
 
 When a remote task ends (or its runner disappears), the hub posts the card's
 closing event itself (agentdeck_tasks.finish_event), so cards look the same on
@@ -114,6 +114,9 @@ class Runners:
             if body["state"] == "running":
                 t["state"] = "running"
             else:
+                reply = body.get("reply")
+                t["reply"] = agentdeck_tasks.clip_utf8(reply, agentdeck_tasks.MAX_REPLY_BYTES) \
+                    if isinstance(reply, str) else ""
                 self._finish(t, body["state"], " ".join(str(body.get("summary") or "").split())[:200])
             return 200, self._public(t)
 
@@ -156,7 +159,8 @@ class Runners:
                 return 409, {"error": "%d tasks are already running on %s" % (agentdeck_tasks.MAX_RUNNING, runner)}
             tid = str(uuid.uuid4())
             self.tasks[tid] = {"id": tid, "runner": runner, "project": project, "model": model, "state": "starting",
-                               "summary": "", "created": self.clock(), "lost_at": None}
+                               "summary": "", "created": self.clock(), "lost_at": None,
+                               "prompt": prompt, "reply": ""}
             r["queue"].append({"type": "start", "task_id": tid, "project": project, "prompt": prompt, "model": model})
             self._prune()
             self.cond.notify_all()
@@ -168,6 +172,26 @@ class Runners:
         with self.cond:
             items += [self._public(t) for t in sorted(self.tasks.values(), key=lambda t: t["created"])]
         return 200, {"tasks": items}
+
+    def reply(self, tid, offset=0):
+        """v1.4.2: a page of a finished task's full reply, from a runner's
+        report or this machine's own tasks."""
+        if not isinstance(tid, str) or not UUID_RE.match(tid):
+            return 404, {"error": "no such task"}
+        with self.cond:
+            t = self.tasks.get(tid)
+            if t is not None:
+                meta = {"id": tid, "project": t["project"], "prompt": t.get("prompt", ""), "model": t.get("model"),
+                        "state": t["state"], "runner": t["runner"]}
+                reply = t.get("reply", "")
+            else:
+                meta = None
+        if meta is not None:
+            return agentdeck_tasks.reply_page(meta, reply, offset)
+        code, resp = self.local.reply(tid, offset)
+        if code == 200:
+            resp["runner"] = self.local_name
+        return code, resp
 
     def stop(self, tid):
         if not isinstance(tid, str) or not UUID_RE.match(tid):

@@ -339,3 +339,17 @@ def test_relay_area_cli(env, capsys):
     out = capsys.readouterr().out
     assert "My-Game\t%s   (area)" % (env.dir / "projects" / "My Game") in out
     assert relay.main(["remove-area", str(env.dir / "projects")]) == 0
+
+
+def test_runner_task_reply_and_usage_reach_the_hub(env, monkeypatch):
+    monkeypatch.setenv("FAKE_TASK_MODE", "long")
+    start_runner(env)
+    code, body = call(env, "POST", "/v1/tasks", env.device,
+                      {"runner": "laptop", "project": "lapproj", "prompt": "long one"})
+    assert code == 201
+    wait_task(env, body["id"], "done")
+    code, page = call(env, "GET", "/v1/tasks/%s/reply" % body["id"], env.device)
+    assert code == 200 and page["runner"] == "laptop" and page["prompt"] == "long one"
+    assert page["total"] > 16000 and page["text"].startswith("Line 000")
+    u = env.relay.hub.usage_message(time.monotonic())
+    assert u["host"] == "laptop" and {w["name"] for w in u["windows"]} == {"five_hour", "seven_day"}

@@ -111,18 +111,26 @@ class Runner:
         self.tasks = agentdeck_tasks.Tasks(
             cfg, lambda: claude_path, lambda: dict(os.environ),
             os.path.join(config_dir(), "task-hook.json"),
-            hook_path=os.path.join(HERE, "agentdeck_hook.py"), on_finish=self.finished,
+            hook_path=os.path.join(HERE, "agentdeck_hook.py"), on_finish=self.finished, on_usage=self.usage_seen,
             host=cfg.get("name") or socket.gethostname())
         # The tasks' hook reports to the hub with this runner's token (it can
         # post events and ask for approvals, never decide them).
         self.tasks.write_hook_config(self.hub.url, self.hub.token)
+
+    def usage_seen(self, limits):
+        """v1.4.2: plan limits from a task's claude -p run refresh the device's ring."""
+        try:
+            self.hub.request("POST", "/api/v1/usage", {"rate_limits": limits, "partial": True})
+        except OSError:
+            pass
 
     def finished(self, task):
         status = None
         for attempt in range(5):
             try:
                 status, _ = self.hub.request("POST", "/api/v1/runner/tasks/" + task.id,
-                                             {"state": task.state, "summary": task.summary})
+                                             {"state": task.state, "summary": task.summary,
+                                              "reply": task.reply})
                 if status in (200, 404):
                     break
             except OSError:

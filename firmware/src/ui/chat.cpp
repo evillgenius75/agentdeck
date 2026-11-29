@@ -12,6 +12,7 @@
 #include "../storage/config_store.h"
 #include "../storage/logger.h"
 #include <time.h>
+#include "reader.h"
 #include "reason.h"
 #include "ui.h"
 
@@ -861,6 +862,10 @@ void poll(uint32_t now) {
           reason::onTranscript(false, nullptr);
           break;
         }
+        if (reader::waiting()) {  // v1.4.2: fetching a task's reply
+          reader::onError(e.text);
+          break;
+        }
         bool wasVoice = s_voice != Voice::None || s_taskOp;
         s_taskOp = false;
         s_current = nullptr;
@@ -929,6 +934,9 @@ void poll(uint32_t now) {
         if (!active()) toast(LV_SYMBOL_PLAY " Task started");
         break;
       }
+      case relay::EventKind::TaskReply:
+        reader::onPiece(e.text);
+        break;
       case relay::EventKind::TaskStopped:
         s_taskOp = false;
         setBusy(false);

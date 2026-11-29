@@ -19,7 +19,7 @@ static constexpr uint32_t kIdleTimeoutMs = 90000;    // no bytes at all for this
 static constexpr uint32_t kTotalTimeoutMs = 200000;  // relay caps a reply at 180 s
 static constexpr size_t kMaxLine = 4096;
 
-enum class Op : uint8_t { Chat, Transcribe, Projects, Runners, StartTask, StopTask, Models };
+enum class Op : uint8_t { Chat, Transcribe, Projects, Runners, StartTask, StopTask, Models, TaskReply };
 
 struct Request {
   Op op;
@@ -408,8 +408,13 @@ static bool runTaskOp(Op op, const char* arg) {
   c->write((const uint8_t*)req.c_str(), req.length());
   bool chunked = false;
   bool notFound = false;
-  if (!readHead(k, chunked, (op == Op::Runners || op == Op::Models) ? runnersError : taskError, &notFound)) {
+  if (!readHead(k, chunked, (op == Op::Runners || op == Op::Models || op == Op::TaskReply) ? runnersError : taskError,
+                &notFound)) {
     c->stop();
+    if (op == Op::TaskReply && notFound) {  // relay restarted, task too old, or an older relay
+      push(EventKind::TaskReply, "");
+      return false;
+    }
     if (op == Op::Models && notFound) {  // older relay: no model choice
       push(EventKind::Models, "");
       return false;
@@ -422,7 +427,11 @@ static bool runTaskOp(Op op, const char* arg) {
   }
   String body;
   core::ChunkedDecoder dechunk;
-  while (body.length() < 8192) {  // 8 runners x 16 projects fits
+  // 8 runners x 16 projects fits in 8 KB; a reply piece (4 KB of text, JSON
+  // escaped, plus the prompt on the first) in 32 KB.
+  const size_t cap = op == Op::TaskReply ? 32768 : 8192;
+  if (op == Op::TaskReply) body.reserve(8192);
+  while (body.length() < cap) {
     int ch = readByte(*c, k.t0, k.lastByte);
     if (ch < 0) break;
     if (chunked) {
@@ -433,6 +442,10 @@ static bool runTaskOp(Op op, const char* arg) {
     body += (char)ch;
   }
   c->stop();
+  if (op == Op::TaskReply) {  // parsed on the UI side (core/taskreply)
+    push(EventKind::TaskReply, body.c_str());
+    return false;
+  }
   JsonDocument d;
   if (deserializeJson(d, body) != DeserializationError::Ok) {
     push(EventKind::Error, "Couldn't read the server's answer.");
@@ -552,6 +565,15 @@ bool startTask(const char* runner, const char* project, const char* prompt, cons
   String body;
   serializeJson(d, body);
   return enqueueText(Op::StartTask, body.c_str());
+}
+
+bool taskReply(const char* taskId, uint32_t offset) {
+  if (!taskId || strlen(taskId) != 36) return false;
+  for (const char* p = taskId; *p; p++)
+    if (!isxdigit((unsigned char)*p) && *p != '-') return false;  // goes into the URL path
+  char path[80];
+  snprintf(path, sizeof(path), "%s/reply?offset=%lu", taskId, (unsigned long)offset);
+  return enqueueText(Op::TaskReply, path);
 }
 
 bool stopTask(const char* taskId) {

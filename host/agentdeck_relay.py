@@ -34,6 +34,7 @@ Tasks (v1.1, see agentdeck_tasks.py), device token only:
   GET  /v1/projects -> {"projects": ["website", ...]}   (the allowlist)
   POST /v1/tasks {"project","prompt"} -> 201 {"id"}     (runs claude -p there)
   GET  /v1/tasks;  DELETE /v1/tasks/{id}                (list; stop one)
+  GET  /v1/tasks/{id}/reply?offset=N                    a page of a finished task's full reply (v1.4.2)
 
 Runners (v1.3, see agentdeck_runners.py): other computers run
 agentdeck_runner.py with a runner token and take tasks from the hub.
@@ -91,6 +92,7 @@ import agentdeck_runners  # noqa: E402  (v1.3: tasks on any of your computers)
 VERSION = "0.4.0"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
+MAX_REPORT_BYTES = 80 * 1024   # v1.4.2: a runner's final report carries the task's full reply
 REPLY_TIMEOUT_S = 180
 PING_EVERY_S = 15
 MAX_CONVERSATIONS = 200
@@ -340,7 +342,8 @@ class Relay:
         self.tasks = agentdeck_tasks.Tasks(
             cfg, self.claude_path, lambda: dict(os.environ, **load_env_file()),
             os.path.join(config_dir(), "task-hook.json"),
-            on_finish=lambda t: self.hub.post_event(agentdeck_tasks.finish_event(t, socket.gethostname())))
+            on_finish=lambda t: self.hub.post_event(agentdeck_tasks.finish_event(t, socket.gethostname())),
+            on_usage=self.usage_seen)
 
         self.runners = agentdeck_runners.Runners(socket.gethostname(), self.tasks, self.hub.post_event,
                                                  allowed_models=self.models)
@@ -383,6 +386,11 @@ class Relay:
         if p and os.path.exists(p):
             return p
         return shutil.which("claude") or p
+
+    def usage_seen(self, limits):
+        """v1.4.2: plan limits seen in a claude -p run (chat or task) refresh
+        the device's usage ring."""
+        self.hub.put_usage({"rate_limits": limits}, socket.gethostname(), merge=True)
 
     def models(self):
         m = self.cfg.get("models")
@@ -476,7 +484,7 @@ def make_handler(relay):
                 return False
             return True
 
-        def read_json(self):
+        def read_json(self, limit=MAX_BODY_BYTES):
             """Body as JSON, or None after answering 400/413."""
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -485,7 +493,7 @@ def make_handler(relay):
             if length <= 0:
                 self.send_json(400, {"error": "empty body"})
                 return None
-            if length > MAX_BODY_BYTES:
+            if length > limit:
                 self.send_json(413, {"error": "body too large"})
                 return None
             try:
@@ -516,6 +524,12 @@ def make_handler(relay):
                 if path == "/v1/runners":
                     return self.send_json(*relay.runners.list_runners())
                 return self.send_json(*relay.runners.list())
+            m = re.match(r"^/v1/tasks/([0-9a-f-]{36})/reply$", path)
+            if m:   # v1.4.2: page through a finished task's full reply
+                if not self.authorized(("device",)):
+                    return
+                o = re.search(r"(?:^|&)offset=(\d{1,7})(?:&|$)", query)
+                return self.send_json(*relay.runners.reply(m.group(1), int(o.group(1)) if o else 0))
             if path == "/api/v1/runner/stream":
                 if self.authorized(("runner",)):
                     self.ndjson(lambda w: relay.runners.stream(self.runner_name, w))
@@ -563,7 +577,7 @@ def make_handler(relay):
             if path == "/api/v1/runner/hello" or path.startswith("/api/v1/runner/tasks/"):
                 if not self.authorized(("runner",)):
                     return
-                body = self.read_json()
+                body = self.read_json(MAX_BODY_BYTES if path == "/api/v1/runner/hello" else MAX_REPORT_BYTES)
                 if body is None:
                     return
                 if path == "/api/v1/runner/hello":
@@ -772,6 +786,9 @@ def make_handler(relay):
                         event = json.loads(raw)
                     except ValueError:
                         continue
+                    limits = agentdeck_tasks.usage_from_rate_event(event)
+                    if limits:
+                        relay.usage_seen(limits)
                     for out in translate(event):
                         self.write_line(out)
                         last_write = time.monotonic()

@@ -31,6 +31,7 @@
 #include "signin.h"
 #include "usage.h"
 #include "settings.h"
+#include "reader.h"
 #include "textentry.h"
 #include "wizard.h"
 #include "theme.h"
@@ -632,8 +633,10 @@ static void renderDetail(uint32_t now) {
     core::formatDuration(now - t.atMs, a, sizeof(a));
     n += snprintf(buf + n, sizeof(buf) - n, "\n  %s   %s ago", t.tool, a);
   }
-  if (chat::isTask(s->id) && n < (int)sizeof(buf))
-    snprintf(buf + n, sizeof(buf) - n, "\n\nStarted from this device.  K: stop the task");
+  if (chat::isTask(s->id) && s->state != State::Done && s->state != State::Error && n < (int)sizeof(buf))
+    n += snprintf(buf + n, sizeof(buf) - n, "\n\nStarted from this device.  K: stop the task");
+  if ((s->state == State::Done || s->state == State::Error) && n < (int)sizeof(buf))  // v1.4.2
+    snprintf(buf + n, sizeof(buf) - n, "\n\nR: read a task's full reply");
   setText(s_dTools, buf);
 }
 
@@ -793,9 +796,13 @@ static void homeKey(int k, uint32_t now) {
 
 // v1.1 tasks: K on a task's detail screen, then Y within 5 s, stops it.
 static uint32_t s_stopArmedMs = 0;
+static void openReply();
 static void detailKey(int k, uint32_t now) {
   int c = tolower(k);
-  if (c == 'k' && chat::isTask(s_detailId)) {
+  if (c == 'r') {  // v1.4.2: the task's whole reply, page by page
+    s_stopArmedMs = 0;
+    openReply();
+  } else if (c == 'k' && chat::isTask(s_detailId)) {
     s_stopArmedMs = now ? now : 1;
     toast("Stop this task? Press Y");
   } else if (c == 'y' && s_stopArmedMs && now - s_stopArmedMs < 5000) {
@@ -816,6 +823,25 @@ static void openUsage() {
   usage::open([back] {
     if (back == View::Overlay) setView(View::Overlay);
     else goHome();
+  });
+}
+
+// v1.4.2: R on a card: the task's full reply (from SD, else the relay).
+static void openReply() {
+  if (s_apprActive || reader::active()) return;
+  const Session* s = findSnap(s_detailId);
+  char id[core::kIdLen], title[core::kProjectLen];
+  core::copyStr(id, sizeof(id), s_detailId);
+  core::copyStr(title, sizeof(title), s && s->project[0] ? s->project : "Task reply");
+  setView(View::Overlay);
+  reader::open(id, title, [id] {
+    // Back to the card if it's still there.
+    if (findSnap(id)) {
+      core::copyStr(s_detailId, sizeof(s_detailId), id);
+      setView(View::Detail);
+    } else {
+      goHome();
+    }
   });
 }
 
@@ -1051,6 +1077,10 @@ static void handleInput(uint32_t now) {
     usage::input(k, nav, now);
     return;
   }
+  if (reader::active()) {
+    reader::input(k, nav, now);
+    return;
+  }
   if (wizard::active()) {
     wizard::input(k, nav, now);
     return;
@@ -1151,6 +1181,7 @@ void begin(TDeckDisplay& tft, const char* configSource) {
   textentry::build(scr);
   signin::build(scr);   // v1.2 Wi-Fi sign-in screen, under every prompt
   usage::build(scr);    // v1.4 usage limits screen
+  reader::build(scr);   // v1.4.2 task reply reader
   reason::build(scr);   // under both prompts
   buildOtaModal(scr);  // under the approval modal
   buildModal(scr);

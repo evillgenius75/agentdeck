@@ -126,7 +126,13 @@ The relay token is the device's token: only it can receive the stream and answer
 
 The ring at the left of the status bar fills with your plan's **current session** (5-hour) usage: green under 70%, amber under 90%, red above. Tap it, or press **U** on Home, for every limit with when it resets ("Current session 70%, resets 3:10 PM", "This week (all models) 37%, resets Tue"), and where and how long ago the numbers came from. Crossing 90% shows a warning once.
 
-The numbers come from Claude Code's status line on your computers: `host/install.py` installs `agentdeck_statusline.py` as your status line (only if you don't have one), which also shows `Haiku 5.5 | 5h 70% | wk 37%` in your terminal and sends the limits to the hub at most once a minute. They update whenever you use Claude Code interactively on any computer (tasks run with `claude -p`, which has no status line).
+The numbers refresh:
+- after every chat and every task from the device (v1.4.2: the relay and runners read the limits `claude -p` reports), and
+- whenever you use Claude Code interactively on a computer with the AgentDeck status line: `host/install.py` installs `agentdeck_statusline.py` as your status line (only if you don't have one), which also shows `Haiku 5.5 | 5h 70% | wk 37%` in your terminal and sends the limits to the hub at most once a minute.
+
+## Reading a task's full reply (v1.4.2)
+
+A task card shows the first 200 characters of Claude's answer. Open a finished card and press **R** for the whole reply in a reader: **N**/Space or ball right for the next page, **P** or ball left for the previous one, ball up/down to scroll, Backspace to go back. It loads page by page from the relay (the first page shows at once) and is saved to the SD card, so it opens again later without the network. The relay keeps the replies of the last 10 tasks per machine until it restarts (up to 64 KB each).
 
 ## Start tasks on any computer (v1.3)
 

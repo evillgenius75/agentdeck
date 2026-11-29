@@ -17,6 +17,7 @@ namespace chatlog {
 static constexpr const char* kDir = "/agentdeck/chats";
 static constexpr const char* kIndex = "/agentdeck/chats/index.jsonl";
 static constexpr size_t kTailBytes = 16 * 1024;
+static constexpr const char* kReplyDir = "/agentdeck/replies";
 
 // ~5.4 KB: kept in PSRAM, not internal RAM (allocated in begin()).
 static core::ChatIndex* s_ix = nullptr;
@@ -128,6 +129,48 @@ bool load(const char* id, void (*cb)(core::ChatKind, const char*)) {
     if (core::parseChatLine(line.c_str(), k, text, buf, kTailBytes)) cb(k, text);
   }
   return true;
+}
+
+static String replyPath(const char* id) { return String(kReplyDir) + "/" + id + ".txt"; }
+
+bool saveReply(const char* id, const char* title, const char* text, size_t len) {
+  if (!s_ok || !core::validChatId(id) || !text) return false;
+  Lock l;
+  if (!SD.exists(kReplyDir)) SD.mkdir(kReplyDir);
+  // Keep at most ~50 (64 KB each at worst): drop an old one to make room.
+  if (File dir = SD.open(kReplyDir)) {
+    int n = 0;
+    String victim;
+    for (File e = dir.openNextFile(); e; e = dir.openNextFile()) {
+      if (!e.isDirectory()) {
+        if (victim.isEmpty()) victim = String(kReplyDir) + "/" + e.name();
+        n++;
+      }
+      e.close();
+    }
+    dir.close();
+    if (n >= 50 && !victim.isEmpty()) SD.remove(victim);
+  }
+  File f = SD.open(replyPath(id), FILE_WRITE);  // truncates
+  if (!f) return false;
+  for (const char* p = title ? title : ""; *p; p++) f.write((uint8_t)(*p == '\n' ? ' ' : *p));
+  f.write((uint8_t)'\n');
+  bool ok = f.write((const uint8_t*)text, len) == len;
+  f.close();
+  return ok;
+}
+
+long loadReply(const char* id, char* title, size_t titleCap, char* text, size_t textCap) {
+  if (!s_ok || !core::validChatId(id) || !title || !titleCap || !text || !textCap) return -1;
+  Lock l;
+  File f = SD.open(replyPath(id), FILE_READ);
+  if (!f) return -1;
+  String t = f.readStringUntil('\n');
+  snprintf(title, titleCap, "%s", t.c_str());
+  size_t n = f.read((uint8_t*)text, textCap - 1);
+  f.close();
+  text[n] = 0;
+  return (long)n;
 }
 
 }  // namespace chatlog

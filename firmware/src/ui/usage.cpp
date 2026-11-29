@@ -114,8 +114,8 @@ void render(uint32_t now) {
     lv_obj_set_style_bg_color(s_bar[i], lv_color_hex(levelColor(w.pct)), LV_PART_INDICATOR);
   }
   if (!have) {
-    setText(s_footer, "No usage data yet. Use Claude Code once on a computer with the AgentDeck status line "
-                      "installed (host/install.py).");
+    setText(s_footer, "No usage data yet. It arrives with the next chat or task from this device, or from "
+                      "Claude Code on a computer with the AgentDeck status line installed.");
     return;
   }
   uint32_t age = u.ageS + (now - at) / 1000;

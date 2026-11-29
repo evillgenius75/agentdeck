@@ -14,6 +14,7 @@ enum class EventKind : uint8_t {
   TaskStopped,  // v1.1: text = project
   Runners,      // v1.3: text = GET /v1/runners JSON (see core/runners.h)
   Models,       // v1.4: text = allowed model names, one per line ("" = none / older relay)
+  TaskReply,    // v1.4.2: text = one piece of a task's reply as JSON (core/taskreply.h); "" = not stored
 };
 
 struct Event {
@@ -47,6 +48,9 @@ bool startTask(const char* runner, const char* project, const char* prompt, cons
 // v1.4: the models the relay lets the device pick (a Models event).
 bool listModels();
 bool stopTask(const char* taskId);
+// v1.4.2: one piece of a finished task's full reply, from byte `offset`
+// (a TaskReply event, or Error).
+bool taskReply(const char* taskId, uint32_t offset);
 
 // Abort the reply in progress (the relay kills its claude process).
 void cancel();
