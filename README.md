@@ -339,3 +339,12 @@ python3 tools/soak.py start --host my-server
 ```
 
 Afterwards: `python3 tools/soak.py report --host my-server`. It fails on any restart, or if free heap ends more than 10% below its level after the first hour.
+
+## Licence, privacy and keys
+
+- [LICENSE](LICENSE): AgentDeck is MIT-licensed.
+- [NOTICE.md](NOTICE.md): third-party libraries, their versions and licences, including how to rebuild with your own copy of the LGPL-3.0 libraries (ESPAsyncWebServer, AsyncTCP).
+- [docs/PRIVACY.md](docs/PRIVACY.md): what leaves the device and where it goes, what's on the SD card, and what to do if the device is lost.
+- [docs/OTA-KEYS.md](docs/OTA-KEYS.md): the firmware update signing key: backup, rotation and what to do if it leaks.
+- CI (`.github/workflows/ci.yml`) runs the native tests, the `tdeck` firmware build and the host tests on every push and pull request.
+- The `tdeck-badimage` rollback test image only builds with `AGENTDECK_ALLOW_BADIMAGE=1` set.
