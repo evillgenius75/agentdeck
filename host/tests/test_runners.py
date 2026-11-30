@@ -364,3 +364,91 @@ def test_runner_task_reply_and_usage_reach_the_hub(env, monkeypatch):
     assert page["total"] > 16000 and page["text"].startswith("Line 000")
     u = env.relay.hub.usage_message(time.monotonic())
     assert u["host"] == "laptop" and {w["name"] for w in u["windows"]} == {"five_hour", "seven_day"}
+
+
+# ---- v1.5 (2026-11-29 re-audit) ---------------------------------------------------
+
+def test_revoked_runner_stream_closes(env, monkeypatch):
+    """N-6: revoking a runner's token cuts its open stream; it goes offline."""
+    monkeypatch.setattr(relay, "TOKEN_RECHECK_S", 0)
+    start_runner(env)
+    cfg = relay.load_config()
+    cfg.update({"hooks": {"h": HOOK}, "runners": {"other": OTHER}})
+    relay.save_config(cfg)
+    later = time.time() + 5
+    os.utime(os.path.join(relay.config_dir(), "config.json"), (later, later))
+    env.relay.cfg_checked = 0
+    end = time.time() + 5
+    while time.time() < end:
+        names = [x["name"] for x in call(env, "GET", "/v1/runners", env.device)[1]["runners"]]
+        if "laptop" not in names:
+            break
+        time.sleep(0.05)
+    assert "laptop" not in names
+    assert not env.relay.runners.remote["laptop"]["online"]
+    assert call(env, "POST", "/api/v1/runner/hello", RTOK, {"projects": []})[0] == 401
+    assert call(env, "POST", "/v1/tasks", env.device,
+                {"runner": "laptop", "project": "lapproj", "prompt": "x"})[0] == 404
+
+
+def test_runners_stream_honours_stop():
+    rs = runners.Runners("srv", types.SimpleNamespace(projects=lambda: {}), lambda b: None)
+    flag = {"stop": False}
+    out = []
+    t = threading.Thread(target=rs.stream, args=("laptop", out.append), kwargs={"stop": lambda: flag["stop"]},
+                         daemon=True)
+    t.start()
+    end = time.time() + 3
+    while not rs.remote.get("laptop", {}).get("online") and time.time() < end:
+        time.sleep(0.01)
+    assert rs.remote["laptop"]["online"]
+    flag["stop"] = True
+    t.join(3)
+    assert not t.is_alive() and not rs.remote["laptop"]["online"]
+
+
+def test_runner_stream_counts_toward_the_token_cap(env, monkeypatch):
+    """N-11: a runner token's stream takes one of its places."""
+    monkeypatch.setattr(relay, "MAX_HOLDS_PER_TOKEN", 1)
+    start_runner(env)
+    assert env.relay.holds == {("runner", "laptop"): 1}
+    env.relay.hub.devices = 1
+    aid = call(env, "POST", "/api/v1/approvals", RTOK, {"session_id": "s", "tool": "Bash"})[1]["id"]
+    assert call(env, "GET", "/api/v1/approvals/%s?wait=1" % aid, RTOK)[0] == 429
+
+
+@pytest.mark.parametrize("text,want", [
+    ("2.1.332 (Claude Code)\n", (2, 1, 332)),
+    ("claude 3.0", (3, 0, 0)),
+    ("v2.10.1-beta", (2, 10, 1)),
+    ("", None),
+    ("unknown", None),
+])
+def test_parse_claude_version(text, want):
+    assert runner_mod.parse_version(text) == want
+
+
+def test_check_claude_version_warns_but_never_fails():
+    def fake(out=None, exc=None):
+        def run(*a, **kw):
+            if exc:
+                raise exc
+            return types.SimpleNamespace(stdout=out, stderr="")
+        return run
+    warned = []
+    assert runner_mod.check_claude_version("claude", warned.append, run=fake("2.1.332 (Claude Code)")) == (2, 1, 332)
+    assert runner_mod.check_claude_version("claude", warned.append, run=fake("2.2.0")) == (2, 2, 0)
+    assert warned == []
+    assert runner_mod.check_claude_version("claude", warned.append, run=fake("2.1.331 (Claude Code)")) == (2, 1, 331)
+    assert len(warned) == 1 and "older than 2.1.332" in warned[0]
+    assert runner_mod.check_claude_version("claude", warned.append, run=fake("???")) is None
+    assert runner_mod.check_claude_version("/nope", warned.append, run=fake(exc=FileNotFoundError())) is None
+    assert runner_mod.check_claude_version("claude", warned.append,
+                                           run=fake(exc=runner_mod.subprocess.TimeoutExpired("c", 15))) is None
+    assert len(warned) == 4
+
+
+def test_check_claude_version_real_binary_missing():
+    warned = []
+    assert runner_mod.check_claude_version("/definitely/not/claude", warned.append) is None
+    assert len(warned) == 1

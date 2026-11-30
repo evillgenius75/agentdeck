@@ -216,13 +216,14 @@ def test_reconnect_resends_pending_approvals():
 def server(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTDECK_RELAY_DIR", str(tmp_path))
     cfg = relay.load_config(create=True)
-    cfg["hooks"] = {"laptop": "H" * 32}
+    cfg["hooks"] = {"laptop": "H" * 32, "desk": "D" * 32}
     r = relay.Relay(cfg)
     srv = relay.ThreadingHTTPServer(("127.0.0.1", 0), relay.make_handler(r))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     s = type("S", (), {})()
     s.port, s.device, s.hook, s.relay = srv.server_address[1], cfg["token"], "H" * 32, r
+    s.desk = "D" * 32
     yield s
     srv.shutdown()
     srv.server_close()
@@ -353,3 +354,140 @@ def test_usage_survives_a_restart(tmp_path):
     m = h2.usage_message(h2.clock())
     assert m["host"] == "srv" and m["windows"][0]["pct"] == 42 and m["age_s"] < 5
     assert hubmod.Hub(usage_path=str(tmp_path / "none.json")).usage is None
+
+
+# ---- v1.5 (2026-11-29 re-audit) ---------------------------------------------------
+
+def test_approvals_are_scoped_to_their_creator():
+    """N-12: only the creating token (or the device) can poll or cancel."""
+    h = hubmod.Hub()
+    h.devices = 1
+    aid = h.create_approval(appr(), owner=("hook", "laptop"))[1]["id"]
+    assert h.get_approval(aid, 0, ("hook", "desk"))[0] == 404
+    assert h.get_approval(aid, 0, ("runner", "laptop"))[0] == 404
+    assert h.cancel_approval(aid, ("hook", "desk"))[0] == 404
+    assert h.approvals[aid].decision == "pending"
+    assert h.get_approval(aid, 0, ("hook", "laptop"))[1]["decision"] == "pending"
+    assert h.get_approval(aid)[0] == 200             # the device (ANY)
+    assert h.cancel_approval(aid, ("hook", "laptop"))[1]["decision"] == "cancelled"
+
+
+def test_sessions_filtered_by_host():
+    h = hubmod.Hub()
+    h.post_event(ev("a", host="laptop"))
+    h.post_event(ev("b", host="desk"))
+    h.post_event(ev("c"))   # host "laptop" from ev()
+    assert sorted(s["session_id"] for s in h.sessions()[1]["sessions"]) == ["a", "b", "c"]
+    assert sorted(s["session_id"] for s in h.sessions("laptop")[1]["sessions"]) == ["a", "c"]
+    assert [s["session_id"] for s in h.sessions("desk")[1]["sessions"]] == ["b"]
+    assert h.sessions("nobody")[1]["sessions"] == []
+
+
+def test_usage_file_is_private(tmp_path):
+    """N-18: usage.json is 0600, even replacing an old 0664 one."""
+    path = tmp_path / "usage.json"
+    path.write_text("{}")
+    os.chmod(path, 0o664)
+    h = hubmod.Hub(usage_path=str(path))
+    assert h.put_usage({"rate_limits": {"five_hour": {"used_percentage": 1}}}, "srv")[0] == 200
+    assert oct(os.stat(path).st_mode & 0o777) == "0o600"
+    assert json.loads(path.read_text())["host"] == "srv"
+
+
+def test_hook_tokens_see_only_their_own_approvals_and_sessions(server):
+    """N-12 over HTTP: another machine's token gets 404 and an empty list."""
+    server.relay.hub.devices = 1
+    aid = call(server, "POST", "/api/v1/approvals", server.hook, appr())[1]["id"]
+    assert server.relay.hub.approvals[aid].owner == ("hook", "laptop")
+    assert call(server, "GET", "/api/v1/approvals/%s" % aid, server.desk)[0] == 404
+    assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.desk)[0] == 404
+    assert call(server, "DELETE", "/api/v1/approvals/%s" % aid, server.desk)[0] == 404
+    assert call(server, "GET", "/api/v1/approvals/%s" % aid, server.hook)[1]["decision"] == "pending"
+    assert call(server, "GET", "/api/v1/approvals/%s" % aid, server.device)[1]["decision"] == "pending"
+    assert call(server, "DELETE", "/api/v1/approvals/%s" % aid, server.device)[1]["decision"] == "cancelled"
+    call(server, "POST", "/api/v1/events", server.hook, ev("mine"))
+    call(server, "POST", "/api/v1/events", server.desk, ev("theirs", host="laptop"))   # stamped "desk"
+    ids = lambda tok: sorted(x["session_id"] for x in call(server, "GET", "/api/v1/sessions", tok)[1]["sessions"])
+    assert ids(server.hook) == ["mine"]
+    assert ids(server.desk) == ["theirs"]
+    assert ids(server.device) == ["mine", "theirs"]
+
+
+def _rewrite_config(r, **changes):
+    """Save config.json with `changes` and make the relay reload it now."""
+    cfg = relay.load_config()
+    cfg.update(changes)
+    relay.save_config(cfg)
+    later = time.time() + 5
+    os.utime(os.path.join(relay.config_dir(), "config.json"), (later, later))
+    r.cfg_checked = 0
+
+
+def test_rotating_the_device_token_ends_its_stream(server, monkeypatch):
+    """N-6: a device stream opened with the old token closes on reload."""
+    monkeypatch.setattr(relay, "TOKEN_RECHECK_S", 0)
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    conn.request("GET", "/api/v1/stream", headers={"Authorization": "Bearer " + server.device})
+    resp = conn.getresponse()
+    assert json.loads(resp.fp.readline()) == {"type": "reset"}
+    wait_devices(server.relay.hub, 1)
+    _rewrite_config(server.relay, token="N" * 32, hooks={"laptop": "H" * 32})
+    end = time.time() + 5
+    while resp.fp.readline() and time.time() < end:   # pings until the relay closes it
+        pass
+    assert time.time() < end
+    wait_devices(server.relay.hub, 0)
+    conn.close()
+
+
+def test_device_stream_survives_an_unrelated_reload(server, monkeypatch):
+    monkeypatch.setattr(relay, "TOKEN_RECHECK_S", 0)
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    conn.request("GET", "/api/v1/stream", headers={"Authorization": "Bearer " + server.device})
+    resp = conn.getresponse()
+    assert json.loads(resp.fp.readline()) == {"type": "reset"}
+    wait_devices(server.relay.hub, 1)
+    _rewrite_config(server.relay, hooks={"laptop": "H" * 32})   # token unchanged
+    time.sleep(2.5)
+    assert server.relay.hub.devices == 1
+    call(server, "POST", "/api/v1/events", server.hook, ev("still"))
+    assert json.loads(resp.fp.readline())["event"]["session_id"] == "still"
+    conn.close()
+
+
+def test_long_polls_are_capped_per_token(server):
+    """N-11: a hook token gets at most MAX_HOLDS_PER_TOKEN long-polls at once."""
+    server.relay.hub.devices = 1
+    aid = call(server, "POST", "/api/v1/approvals", server.hook, appr())[1]["id"]
+    key = ("hook", "laptop")
+    for _ in range(relay.MAX_HOLDS_PER_TOKEN):
+        assert server.relay.hold(key)
+    assert not server.relay.hold(key)
+    assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.hook)[0] == 429
+    assert call(server, "GET", "/api/v1/approvals/%s" % aid, server.hook)[0] == 200    # no wait: not held
+    assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.device)[0] == 200  # device: uncapped
+    server.relay.unhold(key)
+    assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.hook)[0] == 200
+    assert server.relay.holds == {key: relay.MAX_HOLDS_PER_TOKEN - 1}    # the poll gave its place back
+    for _ in range(relay.MAX_HOLDS_PER_TOKEN - 1):
+        server.relay.unhold(key)
+    assert server.relay.holds == {}
+
+
+def test_concurrent_long_polls_hit_the_cap(server, monkeypatch):
+    monkeypatch.setattr(relay, "MAX_HOLDS_PER_TOKEN", 2)
+    server.relay.hub.devices = 1
+    aid = call(server, "POST", "/api/v1/approvals", server.hook, appr())[1]["id"]
+    codes = []
+    threads = [threading.Thread(target=lambda: codes.append(
+        call(server, "GET", "/api/v1/approvals/%s?wait=3" % aid, server.hook)[0])) for _ in range(2)]
+    for t in threads:
+        t.start()
+    end = time.time() + 3
+    while server.relay.holds.get(("hook", "laptop"), 0) < 2 and time.time() < end:
+        time.sleep(0.01)
+    assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.hook)[0] == 429
+    assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.desk)[0] == 404   # its own budget
+    for t in threads:
+        t.join(6)
+    assert codes == [200, 200] and server.relay.holds == {}

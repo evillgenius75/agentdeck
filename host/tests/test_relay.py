@@ -477,3 +477,135 @@ def test_transcribe_adpcm_forwards_l16(server, fake_stt):
     assert transcribe(server, b"\0" * 300, ctype=ADPCM_CT)[0] == 400
     assert transcribe(server, b"\0" * (relay.MAX_ADPCM_BYTES + 256), ctype=ADPCM_CT)[0] == 413
     assert len(fake_stt.requests) == 1
+
+
+# ---- v1.5 (2026-11-29 re-audit) ---------------------------------------------------
+
+def test_relay_version():
+    assert relay.VERSION == "0.6.0"
+
+
+def test_trickling_client_is_dropped(server, monkeypatch):
+    """N-11: a byte every 0.2 s never trips the per-read timeout, but the whole
+    request must arrive within REQUEST_DEADLINE_S; past it the relay closes
+    the connection without an answer."""
+    monkeypatch.setattr(relay, "REQUEST_DEADLINE_S", 1)
+    s = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+    s.sendall(b"GET /v1/health HTTP/1.0\r\nX-Slow: ")
+    start, got = time.time(), None
+    s.settimeout(0.2)
+    while time.time() - start < 5:
+        try:
+            s.sendall(b"a")
+        except OSError:
+            got = b""
+            break
+        try:
+            got = s.recv(1024)
+            break
+        except socket.timeout:
+            continue
+        except OSError:
+            got = b""
+            break
+    s.close()
+    assert got == b"" and time.time() - start < 3
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+    conn.request("GET", "/v1/health")
+    assert conn.getresponse().status == 200   # normal clients are unaffected
+    conn.close()
+
+
+def test_slow_body_is_dropped(server, monkeypatch):
+    monkeypatch.setattr(relay, "REQUEST_DEADLINE_S", 1)
+    s = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+    s.sendall(("POST /v1/chat HTTP/1.0\r\nAuthorization: Bearer %s\r\nContent-Length: 100\r\n\r\n{"
+               % server.token).encode())
+    s.settimeout(4)
+    start = time.time()
+    try:
+        got = s.recv(1024)
+    except OSError:
+        got = b""
+    s.close()
+    assert got == b"" and time.time() - start < 3
+    assert calls(server) == []   # claude never ran
+
+
+def test_long_poll_outlives_the_request_deadline(server, monkeypatch):
+    """The deadline covers reading the request, not waiting for the answer."""
+    monkeypatch.setattr(relay, "REQUEST_DEADLINE_S", 1)
+    server.relay.hub.devices = 1
+    aid = server.relay.hub.create_approval({"session_id": "s", "tool": "Bash"}, owner=("device", None))[1]["id"]
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+    conn.request("GET", "/api/v1/approvals/%s?wait=2" % aid, headers={"Authorization": "Bearer " + server.token})
+    resp = conn.getresponse()
+    assert resp.status == 200 and json.loads(resp.read())["decision"] == "pending"
+    conn.close()
+
+
+def _raw_get(port, path, token=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("GET", path, headers={"Authorization": "Bearer " + token} if token else {})
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    return resp.status
+
+
+def test_device_slots_are_reserved(server):
+    """N-11: when the shared slots are full, only the device token gets in."""
+    server.relay.cfg["hooks"] = {"h": "H" * 32}
+    srv = relay.BoundedServer(("127.0.0.1", 0), relay.make_handler(server.relay), max_handlers=3, reserved=1)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    hogs = []
+    try:
+        for _ in range(2):   # two clients that never finish their headers
+            h = socket.create_connection(("127.0.0.1", port), timeout=5)
+            h.sendall(b"GET /v1/health HTTP/1.0\r\n")
+            hogs.append(h)
+        end = time.time() + 3
+        while srv.slots._value and time.time() < end:
+            time.sleep(0.01)
+        assert srv.slots._value == 0
+        assert _raw_get(port, "/api/v1/sessions", "H" * 32) == 503
+        assert _raw_get(port, "/v1/health") == 503
+        assert _raw_get(port, "/api/v1/sessions", server.token) == 200
+        hogs.pop().close()
+        end = time.time() + 3
+        while _raw_get(port, "/api/v1/sessions", "H" * 32) != 200:
+            assert time.time() < end
+            time.sleep(0.05)
+    finally:
+        for h in hogs:
+            h.close()
+        srv.shutdown()
+        srv.server_close()
+    assert srv.reserved == set()
+
+
+def test_cli_no_longer_says_restart(server, capsys):
+    """N-18: tokens, models and projects hot-reload."""
+    for argv in (["add-hook", "m"], ["revoke-hook", "m"], ["add-runner", "r"], ["revoke-runner", "r"],
+                 ["set-models", "sonnet"], ["add-project", "p", str(server.dir)], ["add-area", str(server.dir)]):
+        assert relay.main(argv) == 0
+    out = capsys.readouterr()
+    assert "restart" not in out.out + out.err
+
+
+def test_projects_hot_reload(server):
+    cfg = relay.load_config()
+    cfg["projects"] = {"site": str(server.dir)}
+    relay.save_config(cfg)
+    later = time.time() + 5
+    os.utime(os.path.join(relay.config_dir(), "config.json"), (later, later))
+    server.relay.cfg_checked = 0
+    server.relay.identify("Bearer x")
+    assert "site" in server.relay.tasks.projects()
+
+
+def test_relay_warns_about_old_claude():
+    """N-19: the relay uses the runner's lenient, warn-only version check."""
+    import agentdeck_runner
+    assert relay.check_claude_version is agentdeck_runner.check_claude_version

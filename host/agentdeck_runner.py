@@ -22,6 +22,7 @@ $AGENTDECK_RUNNER_DIR. Standard library only; the token is never printed.
 import getpass
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -41,11 +42,42 @@ STREAM_IDLE_S = 45          # the hub pings every 15 s
 MAX_BACKOFF_S = 30
 PROJECTS_RECHECK_S = 60
 UNIT = "agentdeck-runner.service"
+# v1.5 (N-19): tasks rely on `--setting-sources ""` meaning "no settings
+# files", verified on this CLI version. Older ones get a warning at startup.
+MIN_CLAUDE_VERSION = (2, 1, 332)
 INSTALL_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "agentdeck-runner")
 
 
 def log(msg):
     print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg), flush=True)
+
+
+def parse_version(text):
+    """(major, minor, patch) from `claude --version` output such as
+    "2.1.332 (Claude Code)", or None. Lenient: the first a.b[.c] wins."""
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else None
+
+
+def check_claude_version(claude, warn, minimum=MIN_CLAUDE_VERSION, run=subprocess.run):
+    """Warn (never fail) if the claude CLI is older than `minimum` or its
+    version can't be read. Returns the parsed version or None."""
+    want = ".".join(str(x) for x in minimum)
+    try:
+        out = run([claude, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        text = (out.stdout or "") + " " + (out.stderr or "")
+    except Exception as e:   # missing binary, timeout, anything: just warn
+        warn("warning: couldn't run %s --version (%s); tasks need Claude Code %s or newer"
+             % (claude, e.__class__.__name__, want))
+        return None
+    v = parse_version(text)
+    if v is None:
+        warn("warning: couldn't read the Claude Code version from %r; %s or newer is required"
+             % (text.strip()[:60], want))
+    elif v < tuple(minimum):
+        warn("warning: Claude Code %s is older than %s; task isolation (--setting-sources \"\") "
+             "is only verified on %s or newer. Update claude." % (".".join(map(str, v)), want, want))
+    return v
 
 
 def config_dir():
@@ -273,7 +305,9 @@ def main(argv=None):
         if not cfg.get("hub") or not cfg.get("token"):
             sys.exit("not set up: run agentdeck_runner.py install --hub URL")
         log("agentdeck-runner %s starting as %s" % (VERSION, cfg.get("name")))
-        Runner(cfg).serve()
+        r = Runner(cfg)
+        check_claude_version(r.tasks.claude_path(), log)
+        r.serve()
         return 0
     if cmd == "install":
         args, i = {}, 1
