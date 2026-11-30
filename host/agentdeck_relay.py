@@ -29,6 +29,9 @@ stream for the device, so it works on any network.
   GET  /api/v1/health                        no auth
 The relay token is the device token. Hook tokens (one per machine) can post
 events and create/poll/cancel approvals, but never read the stream or decide.
+v1.5: a hook or runner token polls and cancels only the approvals it created
+and lists only its own machine's sessions; it may hold at most 4 long-polls or
+streams at once; revoking a token closes its open streams within seconds.
 
 Tasks (v1.1, see agentdeck_tasks.py), device token only:
   GET  /v1/projects -> {"projects": ["website", ...]}   (the allowlist)
@@ -88,12 +91,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agentdeck_hub  # noqa: E402  (v1.1 hub: hooks and device meet here)
 import agentdeck_tasks  # noqa: E402  (v1.1: tasks started from the device)
 import agentdeck_runners  # noqa: E402  (v1.3: tasks on any of your computers)
+from agentdeck_runner import check_claude_version  # noqa: E402  (v1.5, N-19)
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
 SOCKET_TIMEOUT_S = 30         # P-3: per socket read
+REQUEST_DEADLINE_S = 30       # v1.5 (N-11): request line + headers + body, in total
 MAX_HANDLERS = 64             # P-3: concurrent connections
+DEVICE_RESERVED_SLOTS = 4     # v1.5 (N-11): of MAX_HANDLERS, kept for the device token
+MAX_HOLDS_PER_TOKEN = 4       # v1.5 (N-11): concurrent long-polls + streams per hook/runner token
+TOKEN_RECHECK_S = 5           # v1.5 (N-6): open streams re-check their token this often
 MAX_REPORT_BYTES = 80 * 1024   # v1.4.2: a runner's final report carries the task's full reply
 REPLY_TIMEOUT_S = 180
 PING_EVERY_S = 15
@@ -370,6 +378,8 @@ class Relay:
         self.cfg_mtime = self._cfg_mtime()
         self.cfg_checked = time.monotonic()
         self.busy = threading.Lock()
+        self.holds_lock = threading.Lock()
+        self.holds = {}     # (role, name) -> open long-polls + streams (N-11)
         self.hub = agentdeck_hub.Hub(usage_path=os.path.join(config_dir(), "usage.json"))
         # Tasks' own hook reports to this hub with a token that lives only in
         # memory (and the task hook config file, mode 600).
@@ -400,8 +410,9 @@ class Relay:
             return None
 
     def reload_tokens(self):
-        """v1.4.4 (SEC-4): pick up added or revoked tokens without a restart.
-        Checks the config file's mtime at most once a second."""
+        """v1.4.4 (SEC-4): pick up added or revoked tokens (and, v1.5, models
+        and projects) without a restart. Checks the config file's mtime at
+        most once a second."""
         now = time.monotonic()
         if now - self.cfg_checked < 1.0:
             return
@@ -414,7 +425,7 @@ class Relay:
             fresh = load_config()
         except Exception:
             return
-        for k in ("token", "hooks", "runners", "models"):
+        for k in ("token", "hooks", "runners", "models", "projects", "project_roots"):
             if k in fresh:
                 self.cfg[k] = fresh[k]
             else:
@@ -445,6 +456,37 @@ class Relay:
 
     def role(self, header):
         return self.identify(header)[0]
+
+    def stop_when_revoked(self, header, role, name):
+        """v1.5 (N-6): a stop() for a stream opened with `header`: true once
+        that header no longer identifies as (role, name), e.g. after the token
+        was revoked or rotated in config.json. Re-checks every TOKEN_RECHECK_S."""
+        state = {"at": time.monotonic(), "stop": False}
+
+        def stop():
+            if not state["stop"] and time.monotonic() - state["at"] >= TOKEN_RECHECK_S:
+                state["at"] = time.monotonic()
+                state["stop"] = self.identify(header) != (role, name)
+            return state["stop"]
+        return stop
+
+    def hold(self, key):
+        """v1.5 (N-11): take one of a token's MAX_HOLDS_PER_TOKEN long-poll or
+        stream places. False when it has none left. Release with unhold()."""
+        with self.holds_lock:
+            n = self.holds.get(key, 0)
+            if n >= MAX_HOLDS_PER_TOKEN:
+                return False
+            self.holds[key] = n + 1
+            return True
+
+    def unhold(self, key):
+        with self.holds_lock:
+            n = self.holds.get(key, 0) - 1
+            if n > 0:
+                self.holds[key] = n
+            else:
+                self.holds.pop(key, None)
 
     def claude_path(self):
         p = os.path.expanduser(self.cfg.get("claude") or "")
@@ -524,6 +566,74 @@ def make_handler(relay):
         # Streams and long-polls only write while they wait, so they're unaffected.
         timeout = SOCKET_TIMEOUT_S
 
+        def setup(self):
+            super().setup()
+            # v1.5 (N-11): the per-read timeout above never fires for a client
+            # that trickles a byte every few seconds, so the whole request
+            # (line, headers, body) must also arrive within REQUEST_DEADLINE_S.
+            # Past it, reads see end-of-file and the request is dropped.
+            self.deadline_hit = False
+            self.reading = threading.Timer(REQUEST_DEADLINE_S, self._deadline)
+            self.reading.daemon = True
+            self.reading.start()
+
+        def _deadline(self):
+            self.deadline_hit = True
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+        def reading_done(self):
+            """The request has been read: the deadline no longer applies."""
+            self.reading.cancel()
+
+        def finish(self):
+            self.reading.cancel()
+            super().finish()
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.deadline_hit:
+                self.close_connection = True
+                return False          # too slow: drop it without an answer
+            reserved = getattr(self.server, "is_reserved", None)
+            if reserved and reserved(self.request) and \
+                    relay.identify(self.headers.get("Authorization"))[0] != "device":
+                # v1.5 (N-11): this connection took one of the device's slots.
+                self.reading_done()
+                self.send_json(503)
+                self.close_connection = True
+                return False
+            return True
+
+        def send_response(self, code, message=None):
+            self.reading_done()
+            super().send_response(code, message)
+
+        def held(self, run):
+            """v1.5 (N-11): run a long-poll or stream in one of the token's
+            places; 429 if it has none left. The device token isn't capped (it
+            has its own reserved slots, and a stale stream mustn't lock it out)."""
+            self.reading_done()
+            if self.role == "device":
+                return run()
+            key = (self.role, self.token_name)
+            if not relay.hold(key):
+                return self.send_json(429, {"error": "too many open requests for this token"})
+            try:
+                return run()
+            finally:
+                relay.unhold(key)
+
+        def stop_when_revoked(self):
+            return relay.stop_when_revoked(self.headers.get("Authorization"), self.role, self.token_name)
+
+        def owner(self):
+            """v1.5 (N-12): whose approvals this token may see (ANY for the device)."""
+            return agentdeck_hub.ANY if self.role == "device" else (self.role, self.token_name)
+
         def log_message(self, fmt, *args):  # never log message content, only request lines
             sys.stderr.write("%s %s\n" % (self.client_key(), fmt % args))
 
@@ -571,8 +681,13 @@ def make_handler(relay):
             if length > limit:
                 self.send_json(413, {"error": "body too large"})
                 return None
+            raw = self.rfile.read(length)
+            self.reading_done()
+            if self.deadline_hit:
+                self.close_connection = True
+                return None
             try:
-                return json.loads(self.rfile.read(length))
+                return json.loads(raw)
             except (ValueError, RecursionError):
                 self.send_json(400, {"error": "malformed JSON"})
                 return None
@@ -607,7 +722,8 @@ def make_handler(relay):
                 return self.send_json(*relay.runners.reply(m.group(1), int(o.group(1)) if o else 0))
             if path == "/api/v1/runner/stream":
                 if self.authorized(("runner",)):
-                    self.ndjson(lambda w: relay.runners.stream(self.runner_name, w))
+                    stop = self.stop_when_revoked()   # N-6: a revoked runner is cut off
+                    self.held(lambda: self.ndjson(lambda w: relay.runners.stream(self.runner_name, w, stop=stop)))
                 return
             if path == "/api/v1/health":
                 h = {"ok": True, "version": VERSION, "hub": True}
@@ -616,7 +732,10 @@ def make_handler(relay):
                 return self.send_json(200, h)
             if path == "/api/v1/sessions":
                 if self.authorized(("hook", "runner", "device")):
-                    self.send_json(*relay.hub.sessions())
+                    # N-12: a machine's token sees only that machine's sessions.
+                    host = agentdeck_hub.ANY if self.role == "device" else \
+                        (self.token_name or socket.gethostname())[:agentdeck_hub.LIMITS["host"]]
+                    self.send_json(*relay.hub.sessions(host))
                 return
             if path == "/api/v1/device-health":
                 if self.authorized(("hook", "runner", "device")):
@@ -633,7 +752,10 @@ def make_handler(relay):
                 if not aid:
                     return self.send_json(404, {"error": "no such approval"})
                 m = re.search(r"(?:^|&)wait=(\d+)", query)
-                return self.send_json(*relay.hub.get_approval(aid, int(m.group(1)) if m else 0))
+                wait = int(m.group(1)) if m else 0
+                if wait <= 0:
+                    return self.send_json(*relay.hub.get_approval(aid, 0, self.owner()))
+                return self.held(lambda: self.send_json(*relay.hub.get_approval(aid, wait, self.owner())))
             self.send_json(404, {"error": "not found"})
 
         def do_DELETE(self):
@@ -648,7 +770,7 @@ def make_handler(relay):
             aid = self.approval_id()
             if not aid:
                 return self.send_json(404, {"error": "no such approval"})
-            self.send_json(*relay.hub.cancel_approval(aid))
+            self.send_json(*relay.hub.cancel_approval(aid, self.owner()))
 
         def hub_post(self, path):
             if path == "/api/v1/runner/hello" or path.startswith("/api/v1/runner/tasks/"):
@@ -694,7 +816,7 @@ def make_handler(relay):
             if path == "/api/v1/approvals":
                 if self.role != "device" and not relay.budget.take((self.role, self.token_name)):
                     return self.send_json(429, {"error": "too many approvals"})
-                return self.send_json(*relay.hub.create_approval(body))
+                return self.send_json(*relay.hub.create_approval(body, owner=(self.role, self.token_name)))
             self.send_json(404, {"error": "not found"})
 
         def ndjson(self, run):
@@ -709,7 +831,8 @@ def make_handler(relay):
                 pass  # the device or runner went away; it reconnects
 
         def hub_stream(self):
-            self.ndjson(relay.hub.stream)
+            stop = self.stop_when_revoked()   # N-6: a rotated device token ends the stream
+            self.held(lambda: self.ndjson(lambda w: relay.hub.stream(w, stop=stop)))
 
         def do_POST(self):
             path = self.path.split("?")[0]
@@ -736,8 +859,13 @@ def make_handler(relay):
                 return self.send_json(400, {"error": "empty body"})
             if length > MAX_BODY_BYTES:
                 return self.send_json(413, {"error": "body too large"})
+            raw = self.rfile.read(length)
+            self.reading_done()
+            if self.deadline_hit:
+                self.close_connection = True
+                return
             try:
-                body = json.loads(self.rfile.read(length))
+                body = json.loads(raw)
             except (ValueError, RecursionError):
                 return self.send_json(400, {"error": "malformed JSON"})
             if not isinstance(body, dict):
@@ -779,6 +907,10 @@ def make_handler(relay):
             if length < 2:
                 return self.send_json(400, {"error": "empty audio"})
             pcm = self.rfile.read(length)   # held in memory only, never written to disk
+            self.reading_done()
+            if self.deadline_hit:
+                self.close_connection = True
+                return
             if len(pcm) != length:
                 return self.send_json(400, {"error": "short body"})
             if adpcm:
@@ -892,32 +1024,54 @@ def make_handler(relay):
 
 class BoundedServer(ThreadingHTTPServer):
     """P-3: at most MAX_HANDLERS connections at once; the rest get a quick 503
-    and are closed, so a flood can't exhaust the server's threads or memory."""
+    and are closed, so a flood can't exhaust the server's threads or memory.
+    v1.5 (N-11): the last `reserved` slots are only for the device token. A
+    connection that lands in one is answered 503 once its headers show
+    another token (the handler checks is_reserved)."""
     daemon_threads = True
 
-    def __init__(self, addr, handler, max_handlers=None):
-        self.slots = threading.BoundedSemaphore(max_handlers or MAX_HANDLERS)
+    def __init__(self, addr, handler, max_handlers=None, reserved=None):
+        total = max_handlers or MAX_HANDLERS
+        reserved = DEVICE_RESERVED_SLOTS if reserved is None else reserved
+        reserved = max(0, min(reserved, total - 1))
+        self.slots = threading.BoundedSemaphore(total - reserved)
+        self.device_slots = threading.BoundedSemaphore(reserved) if reserved else None
+        self.reserved_lock = threading.Lock()
+        self.reserved = set()     # id() of requests holding a device slot
         super().__init__(addr, handler)
+
+    def is_reserved(self, request):
+        with self.reserved_lock:
+            return id(request) in self.reserved
+
+    def _release(self, request):
+        with self.reserved_lock:
+            dev = id(request) in self.reserved
+            self.reserved.discard(id(request))
+        (self.device_slots if dev else self.slots).release()
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
-            try:
-                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            except OSError:
-                pass
-            self.shutdown_request(request)
-            return
+            if self.device_slots is None or not self.device_slots.acquire(blocking=False):
+                try:
+                    request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
+            with self.reserved_lock:
+                self.reserved.add(id(request))
         try:
             super().process_request(request, client_address)
         except Exception:
-            self.slots.release()
+            self._release(request)
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.slots.release()
+            self._release(request)
 
 
 def serve(cfg):
@@ -925,6 +1079,7 @@ def serve(cfg):
     server = BoundedServer(("127.0.0.1", int(cfg.get("port", 8788))), make_handler(relay))
     relay.set_hub_url("http://127.0.0.1:%d" % server.server_address[1])
     sys.stderr.write("agentdeck-relay %s listening on 127.0.0.1:%s\n" % (VERSION, server.server_address[1]))
+    check_claude_version(relay.claude_path(), lambda m: sys.stderr.write(m + "\n"))   # N-19: warn only
     server.serve_forever()
 
 
@@ -953,14 +1108,14 @@ def main(argv=None):
             cfg["runners"] = runners
             save_config(cfg)
             print(runners[argv[1]])
-            sys.stderr.write("runner token for %r saved; restart the relay to use it\n" % argv[1])
+            sys.stderr.write("runner token for %r saved; the relay picks it up within a second\n" % argv[1])
         else:
             if runners.pop(argv[1], None) is None:
                 print("no runner named %r" % argv[1])
                 return 1
             cfg["runners"] = runners
             save_config(cfg)
-            sys.stderr.write("revoked %r; restart the relay to apply\n" % argv[1])
+            sys.stderr.write("revoked %r; its open connections close within %d s\n" % (argv[1], TOKEN_RECHECK_S + 1))
         return 0
     if cmd in ("add-hook", "revoke-hook"):
         if len(argv) != 2 or not re.match(r"^[A-Za-z0-9._-]{1,32}$", argv[1]):
@@ -973,14 +1128,14 @@ def main(argv=None):
             cfg["hooks"] = hooks
             save_config(cfg)
             print(hooks[argv[1]])
-            sys.stderr.write("hook token for %r saved; restart the relay to use it\n" % argv[1])
+            sys.stderr.write("hook token for %r saved; the relay picks it up within a second\n" % argv[1])
         else:
             if hooks.pop(argv[1], None) is None:
                 print("no hook named %r" % argv[1])
                 return 1
             cfg["hooks"] = hooks
             save_config(cfg)
-            sys.stderr.write("revoked %r; restart the relay to apply\n" % argv[1])
+            sys.stderr.write("revoked %r; the relay stops accepting it within a second\n" % argv[1])
         return 0
     if cmd == "set-models":
         names = [m.strip() for m in (argv[1] if len(argv) == 2 else "").split(",") if m.strip()]
@@ -990,7 +1145,7 @@ def main(argv=None):
         cfg = load_config()
         cfg["models"] = names
         save_config(cfg)
-        print("models the device may pick: %s (restart the relay to apply)" % ", ".join(names))
+        print("models the device may pick: %s" % ", ".join(names))
         return 0
     if cmd == "add-project":
         if len(argv) != 3 or not agentdeck_tasks.NAME_RE.match(argv[1]):
@@ -1005,7 +1160,7 @@ def main(argv=None):
         projects[argv[1]] = path
         cfg["projects"] = projects
         save_config(cfg)
-        print("tasks may now run in %s as %r (restart the relay to apply)" % (path, argv[1]))
+        print("tasks may now run in %s as %r" % (path, argv[1]))
         return 0
     if cmd in ("add-area", "remove-area"):
         if len(argv) != 2:
@@ -1020,7 +1175,7 @@ def main(argv=None):
                 return 1
             if path not in roots:
                 roots.append(path)
-            print("every folder in %s is now a project for tasks (restart the relay to apply)" % path)
+            print("every folder in %s is now a project for tasks" % path)
         else:
             if path not in roots:
                 print("not a project area: %s" % path)

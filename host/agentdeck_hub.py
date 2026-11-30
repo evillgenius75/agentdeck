@@ -38,6 +38,7 @@ MIN_TIMEOUT_S, MAX_TIMEOUT_S = 5, 600
 MAX_WAIT_S = 25
 PING_EVERY_S = 15
 REASON_MAX = 200
+ANY = object()   # v1.5 (N-12): "every owner / host" (the device token's view)
 
 # Field limits, matching the device's buffers (core/session.h, core/approvals.h).
 LIMITS = {"session_id": 63, "project": 47, "host": 31, "tool": 31, "message": 200,
@@ -58,10 +59,11 @@ def _clean_line(text, n):
 
 
 class Approval:
-    __slots__ = ("id", "req", "created", "timeout_s", "decision", "decided", "message", "via")
+    __slots__ = ("id", "req", "created", "timeout_s", "decision", "decided", "message", "via", "owner")
 
-    def __init__(self, aid, req, now, timeout_s):
+    def __init__(self, aid, req, now, timeout_s, owner=None):
         self.id = aid
+        self.owner = owner   # v1.5 (N-12): the identity of the token that created it
         self.req = req
         self.created = now
         self.timeout_s = timeout_s
@@ -122,9 +124,11 @@ class Hub:
             return
         t, host, windows = self.usage
         try:
-            tmp = self.usage_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
+            tmp = self.usage_path + ".tmp"   # v1.5 (N-18): private, like the relay's other files
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"saved": time.time() - (self.clock() - t), "host": host, "windows": windows}, f)
+            os.chmod(tmp, 0o600)
             os.replace(tmp, self.usage_path)
         except OSError:
             pass
@@ -180,8 +184,9 @@ class Hub:
             self.cond.notify_all()
         return 200, {"ok": True}
 
-    def sessions(self):
-        """Latest event per session (for `agentdeck_hook.py check` and debugging)."""
+    def sessions(self, host=ANY):
+        """Latest event per session (for `agentdeck_hook.py check` and debugging).
+        v1.5 (N-12): with `host`, only that machine's sessions."""
         with self.cond:
             now = self.clock()
             self._tick(now)
@@ -191,9 +196,11 @@ class Hub:
                                            "host": b.get("host"), "last_event": b["event"],
                                            "age_s": int(now - t)}
             gone = {b["session_id"] for _, _, b in self.events if b["event"] == "SessionEnd"}
-        return 200, {"sessions": [s for k, s in latest.items() if s["last_event"] != "SessionEnd" or k not in gone]}
+        return 200, {"sessions": [s for k, s in latest.items()
+                                  if (s["last_event"] != "SessionEnd" or k not in gone)
+                                  and (host is ANY or s["host"] == host)]}
 
-    def create_approval(self, body):
+    def create_approval(self, body, owner=None):
         if not isinstance(body, dict):
             return 400, {"error": "malformed JSON"}
         sid, tool = body.get("session_id"), body.get("tool")
@@ -217,12 +224,18 @@ class Hub:
             if sum(1 for a in self.approvals.values() if a.decision == "pending") >= MAX_PENDING:
                 return 503, {"error": "too many pending approvals"}
             aid = secrets.token_hex(16)
-            self.approvals[aid] = Approval(aid, req, now, timeout_s)
+            self.approvals[aid] = Approval(aid, req, now, timeout_s, owner)
             self.version += 1
             self.cond.notify_all()
         return 201, {"id": aid}
 
-    def get_approval(self, aid, wait=0):
+    @staticmethod
+    def _visible(a, who):
+        """v1.5 (N-12): `who` ANY (the device) sees every approval; any other
+        identity only the ones it created."""
+        return a is not None and (who is ANY or a.owner == who)
+
+    def get_approval(self, aid, wait=0, who=ANY):
         wait = max(0, min(MAX_WAIT_S, int(wait or 0)))
         with self.cond:
             end = self.clock() + wait
@@ -230,18 +243,18 @@ class Hub:
                 now = self.clock()
                 self._tick(now)
                 a = self.approvals.get(aid)
-                if a is None:
+                if not self._visible(a, who):
                     return 404, {"error": "no such approval"}
                 if a.decision != "pending" or now >= end:
                     return 200, a.public(now)
                 self.cond.wait(timeout=min(1.0, end - now))
 
-    def cancel_approval(self, aid):
+    def cancel_approval(self, aid, who=ANY):
         with self.cond:
             now = self.clock()
             self._tick(now)
             a = self.approvals.get(aid)
-            if a is None:
+            if not self._visible(a, who):
                 return 404, {"error": "no such approval"}
             if a.decision == "pending":
                 a.decision, a.decided = "cancelled", now
@@ -330,7 +343,9 @@ class Hub:
 
     def stream(self, write, stop=lambda: False):
         """Feed one device connection until write() raises or stop() is true.
-        write(obj) sends one NDJSON line."""
+        write(obj) sends one NDJSON line. stop() is checked at least once a
+        second; the relay makes it true when the device token is rotated
+        (v1.5, N-6)."""
         with self.cond:
             self.devices += 1
             self.cond.notify_all()

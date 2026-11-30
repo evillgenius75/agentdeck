@@ -65,6 +65,10 @@ class Runners:
         return 200, {"ok": True}
 
     def stream(self, name, write, stop=lambda: False):
+        """Feed runner `name` until write() raises, a newer connection
+        replaces this one, or stop() is true. stop() is checked at least once
+        a second; the relay makes it true when the runner's token is revoked
+        (v1.5, N-6), and the runner then shows as offline."""
         with self.cond:
             r = self.remote.setdefault(name, {"queue": [], "conn": 0, "online": False, "lost_at": None,
                                               "projects": [], "version": ""})
