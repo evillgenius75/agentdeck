@@ -370,7 +370,7 @@ class Relay:
         self.cfg_mtime = self._cfg_mtime()
         self.cfg_checked = time.monotonic()
         self.busy = threading.Lock()
-        self.hub = agentdeck_hub.Hub()
+        self.hub = agentdeck_hub.Hub(usage_path=os.path.join(config_dir(), "usage.json"))
         # Tasks' own hook reports to this hub with a token that lives only in
         # memory (and the task hook config file, mode 600).
         self.internal_hook_token = _new_token()

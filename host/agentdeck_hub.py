@@ -20,6 +20,8 @@ connected is refused (503), so the hook falls back to the terminal at once.
 State is in memory only. Standard library only.
 """
 import collections
+import json
+import os
 import re
 import secrets
 import threading
@@ -85,8 +87,9 @@ class Approval:
 
 
 class Hub:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, usage_path=None):
         self.clock = clock
+        self.usage_path = usage_path  # v1.4.4: the last usage survives a relay restart
         self.cond = threading.Condition()
         self.events = collections.deque(maxlen=MAX_EVENTS)  # (seq, t, body)
         self.seq = 0
@@ -97,6 +100,34 @@ class Hub:
         self.health = None  # (time, dict): the device's latest health report
         self.usage = None   # (time, host, windows): plan usage limits (v1.4)
         self.usage_seq = 0
+        self._load_usage()
+
+    # ---- usage persistence ----
+    def _load_usage(self):
+        if not self.usage_path:
+            return
+        try:
+            with open(self.usage_path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            age = max(0.0, time.time() - float(d["saved"]))
+            windows = [w for w in d["windows"] if isinstance(w, dict) and isinstance(w.get("name"), str)
+                       and isinstance(w.get("pct"), int)][:8]
+            if windows and age < 8 * 86400:
+                self.usage = (self.clock() - age, str(d.get("host") or "")[:31], windows)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def _save_usage(self):
+        if not self.usage_path or self.usage is None:
+            return
+        t, host, windows = self.usage
+        try:
+            tmp = self.usage_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"saved": time.time() - (self.clock() - t), "host": host, "windows": windows}, f)
+            os.replace(tmp, self.usage_path)
+        except OSError:
+            pass
 
     # ---- housekeeping (call with the lock held) ----
     def _tick(self, now):
@@ -247,6 +278,7 @@ class Hub:
                 windows.sort(key=lambda w: w["name"])
             self.usage = (self.clock(), host, windows[:8])
             self.usage_seq += 1
+            self._save_usage()
             self.cond.notify_all()
         return 200, {"ok": True}
 

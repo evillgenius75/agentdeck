@@ -342,3 +342,14 @@ def test_device_health_report(server):
     assert code == 200 and body["age_s"] == 0
     assert body["health"] == {"version": "1.1.0", "uptime_s": 99, "free_heap": 140000, "rssi": -60}
     assert call(server, "GET", "/api/v1/device-health")[0] == 401
+
+
+def test_usage_survives_a_restart(tmp_path):
+    """v1.4.4: a relay restart (deploy) mustn't blank the device's usage ring."""
+    path = str(tmp_path / "usage.json")
+    h = hubmod.Hub(usage_path=path)
+    assert h.put_usage({"rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": 1800000000}}}, "srv")[0] == 200
+    h2 = hubmod.Hub(usage_path=path)
+    m = h2.usage_message(h2.clock())
+    assert m["host"] == "srv" and m["windows"][0]["pct"] == 42 and m["age_s"] < 5
+    assert hubmod.Hub(usage_path=str(tmp_path / "none.json")).usage is None
