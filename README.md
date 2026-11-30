@@ -293,6 +293,7 @@ Over USB at 115200 baud, one JSON object per line (as `tools/provision.py` does)
 | `{"cmd":"set", ...}` | `volume` (off/low/medium/high), `quiet_start`/`quiet_end` ("22:00"), `quiet_off`, `brightness` (1–16), `screen_timeout_s`, `relay_url`, `relay_token`. |
 | `{"cmd":"wifi_add","ssid":"...","psk":"..."}`, `wifi_list`, `wifi_clear` | Saved networks. |
 | `{"cmd":"log","bytes":4000}` | End of the current log file. |
+| `{"cmd":"clean"}` | Delete chat history, saved task replies and logs from the SD card, then restart. Wi-Fi, pairing and relay settings stay. |
 | `{"cmd":"mic_test","ms":3000}` | Microphone levels while you talk. |
 | `{"cmd":"chat","message":"..."}` | Send a chat as if typed. |
 | `{"cmd":"alert","kind":"waiting"}` | Play an alert (waiting, approval, done, error). |

@@ -4,13 +4,18 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <SD.h>
+
+#include <vector>
 
 #include "../api/server.h"
 #include "../audio/mic.h"
+#include "../board/board.h"
 #include "../net/relay_client.h"
 #include "../net/wifi_manager.h"
 #include "../storage/config_store.h"
 #include "../storage/logger.h"
+#include "../storage/sdcard.h"
 #include "../ui/ui.h"
 #include "alerts.h"
 #include "state.h"
@@ -18,6 +23,31 @@
 namespace console {
 
 static String s_line;
+
+// Delete every file directly inside `dir` (no subfolders are expected).
+// Caller holds the SPI mutex.
+static int wipeDir(const char* dir) {
+  std::vector<String> paths;
+  if (File d = SD.open(dir)) {
+    if (d.isDirectory()) {
+      for (File f = d.openNextFile(); f; f = d.openNextFile()) {
+        if (!f.isDirectory()) paths.push_back(f.path());
+        f.close();
+      }
+    }
+    d.close();
+  }
+  int n = 0;
+  for (auto& p : paths) n += SD.remove(p) ? 1 : 0;
+  return n;
+}
+
+static int wipeUserData() {
+  xSemaphoreTake(board::spiMutex(), portMAX_DELAY);
+  int n = wipeDir("/agentdeck/chats") + wipeDir("/agentdeck/replies") + wipeDir("/agentdeck/logs");
+  xSemaphoreGive(board::spiMutex());
+  return n;
+}
 
 static void reply(const JsonDocument& d) {
   Serial.print("@@ ");
@@ -136,6 +166,17 @@ static void handle(const String& raw) {
     Serial.println("----- log tail -----");
     out["ok"] = logger::tailToSerial(bytes);
     Serial.println("----- end -----");
+  } else if (strcmp(cmd, "clean") == 0) {
+    // v1.4.5: {"cmd":"clean"} deletes chat history, saved task replies and
+    // logs from the SD card, then restarts so nothing in RAM refers to them.
+    // Config (Wi-Fi, pairing token, relay), tones and NVS are kept.
+    out["ok"] = sdcard::status() == sdcard::Status::Ok;
+    out["removed"] = out["ok"] ? wipeUserData() : 0;
+    reply(out);
+    Serial.flush();
+    delay(200);
+    ESP.restart();
+    return;
   } else if (strcmp(cmd, "set") == 0) {
     // Test hook (M3) until the M5 settings screen: volume / quiet hours /
     // brightness / screen timeout. Saved to SD + NVS.

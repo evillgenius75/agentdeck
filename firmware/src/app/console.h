@@ -3,6 +3,7 @@
 //   {"cmd":"info"}
 //   {"cmd":"wifi_add","ssid":"...","psk":"..."}
 //   {"cmd":"wifi_list"}   {"cmd":"wifi_clear"}
+//   {"cmd":"clean"}       delete SD chat history, saved replies and logs, restart
 // Replies are one JSON line prefixed with "@@ ".
 #pragma once
 
