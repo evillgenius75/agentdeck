@@ -35,7 +35,7 @@ def authorized(a, method, path, body):
         return False
     f = dict(kv.split("=", 1) for kv in a[len("AgentDeck "):].split(","))
     raw = json.dumps(body).encode() if body is not None else b""
-    return agentdeck_hook.sign_request(TOKEN, method, path.split("?")[0], raw, ts=f["ts"], nonce=f["nonce"])[0] == a
+    return agentdeck_hook.sign_request(TOKEN, method, path, raw, ts=f["ts"], nonce=f["nonce"])[0] == a
 
 class FakeDeck:
     def __init__(self):

@@ -46,6 +46,7 @@ Approval* ApprovalQueue::create(const ApprovalRequest& r, const char* id, uint32
   slot->seq = nextSeq_++;
   slot->createdMs = nowMs;
   slot->hiddenBytes = r.hiddenBytes;
+  copyStr(slot->createNonce, sizeof(slot->createNonce), r.createNonce ? r.createNonce : "");
   if (r.exactTimeout && r.timeoutS >= 1 && r.timeoutS <= kMaxApprovalTimeoutS) slot->timeoutMs = r.timeoutS * 1000u;
   else slot->timeoutMs = clampApprovalTimeout(r.timeoutS) * 1000u;
   slot->decision = Decision::Pending;

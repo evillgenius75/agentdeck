@@ -4,7 +4,12 @@
 //
 // Request:  Authorization: AgentDeck ts=<unix>,nonce=<16 hex>,sig=<64 hex>
 //           sig = HMAC-SHA256(token, METHOD\npath\nts\nnonce\nsha256hex(body))
-// Decision: X-AgentDeck-Sig: HMAC-SHA256(token, "decision\n"+id+"\n"+decision+"\n"+nonce)
+// Created:  201 X-AgentDeck-Sig: HMAC-SHA256(token, "created\n"+id+"\n"+createNonce)
+// Decision: X-AgentDeck-Sig: HMAC-SHA256(token, "decision\n"+id+"\n"+decision+"\n"+pollNonce+"\n"+createNonce)
+//   v1.5.0 (re-audit N-1): both bind the answer to the create request, so a
+//   man-in-the-middle can't hand the hook another approval's id.
+// path = URL-decoded path, plus "?"+decoded query params joined by "&" in
+//   received order when there are any (v1.5.0, N-9/N-15).
 // The token itself never crosses the network.
 #pragma once
 #include <stddef.h>
@@ -15,7 +20,7 @@ namespace core {
 constexpr size_t kNonceLen = 16;       // hex chars
 constexpr size_t kSigHexLen = 64;
 constexpr uint32_t kMaxClockSkewS = 120;
-constexpr size_t kNonceRing = 64;
+constexpr size_t kNonceRing = 128;  // v1.5.0 (N-2): plus a timestamp floor
 
 class Sha256 {
  public:
@@ -57,18 +62,29 @@ AuthResult verifyRequest(const char* token, const char* header, const char* meth
                          const char* bodySha256Hex, uint32_t epochNow, SignedAuth* outAuth);
 
 // The decision signature (64 hex + NUL).
-void decisionSig(const char* token, const char* id, const char* decision, const char* nonce, char out[65]);
+void decisionSig(const char* token, const char* id, const char* decision, const char* pollNonce,
+                 const char* createNonce, char out[65]);
+// The 201 create reply's signature (64 hex + NUL).
+void createdSig(const char* token, const char* id, const char* createNonce, char out[65]);
 
 // Rejects a nonce seen recently. Only valid (signed) requests are added, so
-// an attacker can't flush it.
+// an attacker can't flush it. v1.5.0 (N-2): each entry keeps its timestamp;
+// evicting one raises a floor, and a timestamp at or below the floor is refused, so
+// a request can't be replayed once its nonce has left the ring.
 class NonceRing {
  public:
-  bool seen(const char* nonce) const;
-  void add(const char* nonce);
+  // True if this request must be refused (nonce seen, or ts at or below the floor).
+  bool replayed(const char* nonce, uint32_t ts) const;
+  void add(const char* nonce, uint32_t ts);
+  // Raise the floor (never lowers it), e.g. to the first NTP time after boot.
+  void raiseFloor(uint32_t ts) { if (ts > floor_) floor_ = ts; }
+  uint32_t floor() const { return floor_; }
 
  private:
   char ring_[kNonceRing][kNonceLen + 1] = {};
+  uint32_t ts_[kNonceRing] = {};
   size_t next_ = 0;
+  uint32_t floor_ = 0;
 };
 
 }  // namespace core

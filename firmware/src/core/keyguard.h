@@ -23,10 +23,12 @@ class KeyGuard {
     lastKey_ = now;
     anyKey_ = true;
   }
-  // A (new) modal became visible.
-  void onShow(uint32_t now) {
+  // A (new) modal became visible. `textOpen`: a text field (chat, task,
+  // reason, wizard) had the keyboard, so the user may be mid-sentence even
+  // after a pause; v1.5.0 (re-audit N-13) starts locked then too.
+  void onShow(uint32_t now, bool textOpen = false) {
     shown_ = now;
-    locked_ = anyKey_ && (int32_t)(now - lastKey_) < (int32_t)kTypingLockMs;
+    locked_ = textOpen || (anyKey_ && (int32_t)(now - lastKey_) < (int32_t)kTypingLockMs);
   }
   // The screen woke: the modal only became visible now (keeps any lock).
   void restart(uint32_t now) { shown_ = now; }

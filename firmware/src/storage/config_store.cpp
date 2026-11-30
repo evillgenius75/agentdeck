@@ -77,32 +77,43 @@ static bool writeSd(const char* json) {
 Source load(core::Config& cfg) {
   Source src;
   std::unique_ptr<core::Config> other(new core::Config());  // boot only: heap, not stack or .bss
-  core::Config& nvs = *other;
-  bool sdOk = readSd(cfg);
-  bool nvsOk = readNvs(nvs);
-  switch (core::pickConfigCopy(sdOk, cfg.gen, nvsOk, nvs.gen)) {
+  core::Config& sd = *other;
+  bool sdOk = readSd(sd);
+  bool nvsOk = readNvs(cfg);
+  // v1.5.0 (re-audit N-7): secrets (Wi-Fi passwords, pairing token, relay
+  // URL/token) come from NVS only. The SD card copy can change preferences
+  // (when it is at least as new: editing it on a PC still works), but a card
+  // can no longer plant networks, tokens or a relay.
+  switch (core::pickConfigCopy(sdOk, sd.gen, nvsOk, cfg.gen)) {
     case 1:
+      if (!nvsOk) {
+        core::setDefaults(cfg);
+        logger::printf("[config] no NVS copy: preferences from SD, secrets from it ignored");
+      }
+      core::applyPreferences(cfg, sd);
+      if (sd.gen > cfg.gen) cfg.gen = sd.gen;
       src = Source::Sd;
       break;
     case 2:
-      if (sdOk) logger::printf("[config] SD copy is older (gen %lu < %lu); using NVS", (unsigned long)cfg.gen,
-                               (unsigned long)nvs.gen);
-      cfg = nvs;
+      if (sdOk) logger::printf("[config] SD copy is older (gen %lu < %lu); using NVS", (unsigned long)sd.gen,
+                               (unsigned long)cfg.gen);
       src = Source::Nvs;
       break;
     default:
       core::setDefaults(cfg);
       src = Source::Defaults;
   }
+  bool sdHasSecrets = sdOk && core::hasSecrets(sd);
+  if (sdHasSecrets) logger::printf("[config] removing secrets from the SD copy (kept in NVS)");
 
   bool dirty = false;
   if (!cfg.token[0]) {
     core::generateToken(cfg.token, hwRand);
     dirty = true;
   }
-  // Keep both copies in step: a card edited on a PC updates NVS, and a fresh
-  // card gets the NVS config written to it.
-  if (dirty || src != Source::Sd) save(cfg);
+  // Keep both copies in step: a card edited on a PC updates NVS, a fresh card
+  // gets the (secret-free) config written to it, and an old card loses its secrets.
+  if (dirty || src != Source::Sd || sdHasSecrets) save(cfg);
   else {
     char buf[2048];
     if (core::serializeConfig(cfg, buf, sizeof(buf), false)) writeNvs(buf);
@@ -117,9 +128,11 @@ bool save(core::Config& cfg) {
   app::bumpConfigGen();
   cfg.gen++;
   char buf[2048];
-  if (!core::serializeConfig(cfg, buf, sizeof(buf), true)) return false;
+  // The SD card gets no secrets (N-7); NVS gets everything.
+  if (!core::serializeConfig(cfg, buf, sizeof(buf), true, false)) return false;
   s_lastSdOk = sdcard::status() != sdcard::Status::Ok || writeSd(buf);  // no card: nothing to fail
   if (!s_lastSdOk) logger::printf("[config] SD copy NOT written (NVS copy is newer)");
+  if (!core::serializeConfig(cfg, buf, sizeof(buf), false, true)) return false;
   return writeNvs(buf);
 }
 

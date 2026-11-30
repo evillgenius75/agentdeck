@@ -30,6 +30,7 @@ constexpr uint32_t kReasonTypingMs = 15000;   // each keypress keeps it open thi
 constexpr uint32_t kReasonSlackMs = 2000;     // LAN: the hook polls until timeout + 5 s
 constexpr uint32_t kHubDecisionMarginMs = 8000;  // hub: close early so the decision (TLS POST) lands before the hub's expiry
 constexpr size_t kHubIdLen = 33;              // v1.1: hub approval ids are 32 hex chars
+constexpr size_t kCreateNonceLen = 17;        // v1.5.0 (N-1): the create request's nonce (16 hex + NUL)
 
 enum class Decision : uint8_t { Pending, Allow, Deny, Expired, Cancelled };
 const char* decisionName(Decision d);
@@ -44,6 +45,7 @@ struct ApprovalRequest {
   uint32_t timeoutS;
   uint32_t hiddenBytes;   // v1.4.4 (S-4): input bytes not shown in detail; >0 means allow is disabled
   bool exactTimeout;      // v1.4.4 (S-6): hub remaining_s, not raised to the 5 s minimum
+  const char* createNonce;  // v1.5.0 (N-1): LAN create request's nonce; decisions are signed over it
 };
 
 struct Approval {
@@ -56,6 +58,7 @@ struct Approval {
   char summary[kSummaryLen];
   char detail[kDetailLen];
   uint32_t hiddenBytes;  // v1.4.4: >0: part of the request isn't shown, so it can't be allowed here
+  char createNonce[kCreateNonceLen];  // v1.5.0 (N-1): binds the signed decision to this request
   uint32_t seq;          // creation order (oldest pending is shown first)
   uint32_t createdMs;
   uint32_t timeoutMs;

@@ -77,9 +77,13 @@ class Device:
 
     def request(self, method, path, body=None, headers=None, timeout=10):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-        # The OTA image isn't in the request signature: it carries its own (SEC-2).
-        signed_body = b"" if path.startswith("/api/v1/ota") else (body or b"")
-        h = {"Authorization": sign_request(self.token, method, path.split("?")[0], signed_body)[0]}
+        # The OTA image carries its own ECDSA signature (SEC-2); the request
+        # signature covers that header instead of the image (v1.5.0, N-9).
+        if path.startswith("/api/v1/ota"):
+            signed_body = (headers or {}).get("X-Firmware-Signature", "").encode()
+        else:
+            signed_body = body or b""
+        h = {"Authorization": sign_request(self.token, method, path, signed_body)[0]}
         h.update(headers or {})
         conn.request(method, path, body=body, headers=h)
         resp = conn.getresponse()

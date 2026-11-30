@@ -124,9 +124,13 @@ bool uploadStart(size_t total, const char* version, const char* md5hex, const ch
     snprintf(err, errLen, "this firmware has no update key built in; flash over USB");
     return false;
   }
-  s_sigLen = 0;
-  if (!sigB64 || mbedtls_base64_decode(s_sig, sizeof(s_sig), &s_sigLen, (const unsigned char*)sigB64,
-                                       strlen(sigB64)) != 0 || s_sigLen < 8) {
+  // v1.5.0 (re-audit N-10): decode into a local buffer; s_sig is only
+  // replaced once s_flow.begin() has accepted this upload, so a second POST
+  // can't change the signature verifyTask is checking.
+  uint8_t sig[sizeof(s_sig)];
+  size_t sigLen = 0;
+  if (!sigB64 || mbedtls_base64_decode(sig, sizeof(sig), &sigLen, (const unsigned char*)sigB64,
+                                       strlen(sigB64)) != 0 || sigLen < 8) {
     snprintf(err, errLen, "X-Firmware-Signature header required (sign with tools/ota.py)");
     return false;
   }
@@ -149,6 +153,8 @@ bool uploadStart(size_t total, const char* version, const char* md5hex, const ch
     snprintf(err, errLen, "another update is in progress");
     return false;
   }
+  memcpy(s_sig, sig, sigLen);
+  s_sigLen = sigLen;
   // Sequential writes erase sector by sector, so no long blocking erase here.
   if (esp_ota_begin(s_target, OTA_WITH_SEQUENTIAL_WRITES, &s_handle) != ESP_OK) {
     s_flow.uploaded(false, "esp_ota_begin failed", millis());

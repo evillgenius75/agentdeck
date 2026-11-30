@@ -304,7 +304,7 @@ static void test_config_defaults_and_roundtrip() {
   Config c;
   const char* j = R"({"wifi":[{"ssid":"home","psk":"pw"}],"hostname":"desk","timezone":"CST6CDT,M3.2.0,M11.1.0",
     "volume":"low","quiet_hours":{"start":"22:00","end":"07:30"},"brightness":9,"screen_timeout_s":60,
-    "legacy_status_enabled":false})";
+    "legacy_status":true})";
   TEST_ASSERT_TRUE(parseConfig(j, strlen(j), c));
   TEST_ASSERT_EQUAL(1, c.wifiCount);
   TEST_ASSERT_EQUAL_STRING("home", c.wifi[0].ssid);
@@ -313,7 +313,7 @@ static void test_config_defaults_and_roundtrip() {
   TEST_ASSERT_EQUAL(22 * 60, c.quietStartMin);
   TEST_ASSERT_EQUAL(7 * 60 + 30, c.quietEndMin);
   TEST_ASSERT_EQUAL(9, c.brightness);
-  TEST_ASSERT_FALSE(c.legacyStatusEnabled);
+  TEST_ASSERT_TRUE(c.legacyStatusEnabled);
   TEST_ASSERT_EQUAL_STRING("", c.token);
 
   generateToken(c.token, fakeRand);
@@ -1336,6 +1336,53 @@ static void test_reply_pages() {
   TEST_ASSERT_EQUAL((int)pages, (int)core::replyPageCount(big, 999, 100));
 }
 
+// Re-audit N-5: legacy /status is off by default, and the pre-1.5.0 key
+// (saved as true by the old default) no longer turns it on.
+static void test_config_legacy_status_opt_in() {
+  Config c;
+  TEST_ASSERT_TRUE(parseConfig("{}", 2, c));
+  TEST_ASSERT_FALSE(c.legacyStatusEnabled);
+  const char* old = R"({"legacy_status_enabled":true})";
+  TEST_ASSERT_TRUE(parseConfig(old, strlen(old), c));
+  TEST_ASSERT_FALSE(c.legacyStatusEnabled);
+}
+
+// Re-audit N-7: the SD copy carries no secrets, and only its preferences are
+// ever applied to the NVS config.
+static void test_config_sd_copy_has_no_secrets() {
+  Config c;
+  setDefaults(c);
+  upsertNetwork(c, "home", "wifi-password-1");
+  generateToken(c.token, fakeRand);
+  copyStr(c.relayUrl, sizeof(c.relayUrl), "https://relay.example");
+  copyStr(c.relayToken, sizeof(c.relayToken), "relay-secret-token");
+  c.brightness = 7;
+  char buf[2048];
+  TEST_ASSERT_TRUE(serializeConfig(c, buf, sizeof(buf), true, false));
+  TEST_ASSERT_NULL(strstr(buf, "wifi-password-1"));
+  TEST_ASSERT_NULL(strstr(buf, c.token));
+  TEST_ASSERT_NULL(strstr(buf, "relay-secret-token"));
+  TEST_ASSERT_NULL(strstr(buf, "relay.example"));
+  Config sd;
+  TEST_ASSERT_TRUE(parseConfig(buf, strlen(buf), sd));
+  TEST_ASSERT_FALSE(hasSecrets(sd));
+  TEST_ASSERT_EQUAL(7, sd.brightness);
+  TEST_ASSERT_TRUE(hasSecrets(c));
+
+  // A planted card: other networks, token and relay. Only preferences apply.
+  const char* planted = R"({"wifi":[{"ssid":"evil","psk":"x"}],"token":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "relay":{"url":"https://evil.example","token":"t"},"brightness":3,"gen":99})";
+  Config p;
+  TEST_ASSERT_TRUE(parseConfig(planted, strlen(planted), p));
+  Config merged = c;
+  applyPreferences(merged, p);
+  TEST_ASSERT_EQUAL(3, merged.brightness);
+  TEST_ASSERT_EQUAL_STRING(c.token, merged.token);
+  TEST_ASSERT_EQUAL_STRING("https://relay.example", merged.relayUrl);
+  TEST_ASSERT_EQUAL(1, merged.wifiCount);
+  TEST_ASSERT_EQUAL_STRING("home", merged.wifi[0].ssid);
+}
+
 static void test_config_copy_choice() {
   using core::pickConfigCopy;
   TEST_ASSERT_EQUAL(1, pickConfigCopy(true, 5, true, 5));   // tie: SD (edited on a PC)
@@ -1392,6 +1439,22 @@ static void test_keyguard_quiet_period() {
   h.onShow(5000 + kTypingLockMs);
   TEST_ASSERT_FALSE(h.locked());
   TEST_ASSERT_TRUE(h.armed(5000 + kTypingLockMs + kKeyQuietMs));
+}
+
+// Re-audit N-13: a text field had the keyboard, so even after a long pause
+// the modal starts locked until a trackball click.
+static void test_keyguard_text_open_starts_locked() {
+  KeyGuard g;
+  g.noteKey(1000);
+  g.onShow(60000, true);          // a minute after the last key, but chat was open
+  TEST_ASSERT_TRUE(g.locked());
+  TEST_ASSERT_FALSE(g.armed(70000));
+  g.unlock();
+  TEST_ASSERT_TRUE(g.armed(70000));
+  KeyGuard h;
+  h.noteKey(1000);
+  h.onShow(60000, false);         // the list screen: not locked
+  TEST_ASSERT_FALSE(h.locked());
 }
 
 static void test_keyguard_reason_editor_hands_over() {
@@ -1468,21 +1531,36 @@ static void test_lan_hmac_vector() {
   TEST_ASSERT_EQUAL(AuthResult::BadHeader, verifyRequest(token, nullptr, "GET", "/", body, 0, nullptr));
   TEST_ASSERT_FALSE(parseSignedAuth("AgentDeck ts=1,nonce=XYZ,sig=00", a));
   char d[65];
-  decisionSig(token, "abc", "allow", "00112233aabbccdd", d);
-  TEST_ASSERT_EQUAL_STRING("d93800e003edc9623c5ab7ca3289129a3ba6e31cc24d66366661088ab20f33b0", d);
+  decisionSig(token, "abc", "allow", "00112233aabbccdd", "8899aabbccddeeff", d);
+  TEST_ASSERT_EQUAL_STRING("c35a9daaf54c6fbb5c207e07dfd75799d33cc6fbb2b7dad1ed7a0875fed6e998", d);
+  createdSig(token, "abc", "8899aabbccddeeff", d);
+  TEST_ASSERT_EQUAL_STRING("743c2204930da998a7c511f090647d62c1bb02a45bdaa8120828ed402bac309c", d);
+  // A query is part of the signed path (v1.5.0, N-9): the same header no longer verifies.
+  TEST_ASSERT_EQUAL(AuthResult::BadSig, verifyRequest(token, hdr, "POST", "/api/v1/approvals?wait=5", body, 0, nullptr));
 }
 
 static void test_nonce_ring() {
   NonceRing r;
-  TEST_ASSERT_FALSE(r.seen("00112233aabbccdd"));
-  r.add("00112233aabbccdd");
-  TEST_ASSERT_TRUE(r.seen("00112233aabbccdd"));
+  const uint32_t t0 = 1795980000;
+  TEST_ASSERT_FALSE(r.replayed("00112233aabbccdd", t0));
+  r.add("00112233aabbccdd", t0);
+  TEST_ASSERT_TRUE(r.replayed("00112233aabbccdd", t0));
   char n[17];
   for (int i = 0; i < (int)kNonceRing; i++) {
     snprintf(n, sizeof n, "%016x", i + 1);
-    r.add(n);
+    TEST_ASSERT_FALSE(r.replayed(n, t0 + 1));
+    r.add(n, t0 + 1);
   }
-  TEST_ASSERT_FALSE(r.seen("00112233aabbccdd"));   // pushed out after kNonceRing more
+  // Re-audit N-2: pushed out of the ring, but its timestamp is now below the
+  // floor, so the replay is still refused.
+  TEST_ASSERT_EQUAL_UINT32(t0, r.floor());
+  TEST_ASSERT_TRUE(r.replayed("00112233aabbccdd", t0));
+  TEST_ASSERT_FALSE(r.replayed("ffffffffffffffff", t0 + 1));  // same second as the ring: still fine
+  r.raiseFloor(t0 + 100);                                      // first NTP time after a reboot
+  TEST_ASSERT_TRUE(r.replayed("eeeeeeeeeeeeeeee", t0 + 100));
+  TEST_ASSERT_FALSE(r.replayed("eeeeeeeeeeeeeeee", t0 + 101));
+  r.raiseFloor(t0);                                            // never lowers
+  TEST_ASSERT_EQUAL_UINT32(t0 + 100, r.floor());
 }
 
 
@@ -1593,6 +1671,9 @@ int main() {
   RUN_TEST(test_keyguard_continuous_typing_never_arms);
   RUN_TEST(test_keyguard_quiet_period);
   RUN_TEST(test_keyguard_reason_editor_hands_over);
+  RUN_TEST(test_keyguard_text_open_starts_locked);
+  RUN_TEST(test_config_legacy_status_opt_in);
+  RUN_TEST(test_config_sd_copy_has_no_secrets);
   RUN_TEST(test_hidden_bytes_block_allow);
   RUN_TEST(test_hub_remaining_not_raised);
   RUN_TEST(test_sha256_known);

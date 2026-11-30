@@ -1,14 +1,27 @@
 #!/usr/bin/env python3
 """Stand-in for `claude -p --output-format stream-json --verbose` in task tests."""
-import json, os, sys, time
+import json, os, shlex, sys, time
 log = os.environ.get("FAKE_TASK_LOG")
+
+
+def hook_flag(flag):
+    """v1.5.0: the card's labels ride on the hook's command line (--project/--host)."""
+    try:
+        s = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+        cmd = shlex.split(s["hooks"]["PermissionRequest"][0]["hooks"][0]["command"])
+        return cmd[cmd.index(flag) + 1]
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
 if log:
     with open(log, "a") as f:
         f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(),
                             "agentdeck_config": os.environ.get("AGENTDECK_CONFIG"),
                             "disable": os.environ.get("AGENTDECK_DISABLE"),
-                            "project": os.environ.get("AGENTDECK_PROJECT"),
-                            "host": os.environ.get("AGENTDECK_HOST")}) + "\n")
+                            "project": hook_flag("--project"),
+                            "host": hook_flag("--host"),
+                            "env_project": os.environ.get("AGENTDECK_PROJECT")}) + "\n")
 mode = os.environ.get("FAKE_TASK_MODE", "ok")
 if mode == "sleep":
     time.sleep(60)

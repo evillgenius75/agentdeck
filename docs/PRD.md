@@ -224,7 +224,8 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 ### FR-8 Configuration and storage
 
 - FR-8.1 Config lives in `/agentdeck/config.json` on the SD card and is mirrored to NVS, so the device still boots without a card.
-- FR-8.2 Fields: `wifi[]` (ssid, psk), `token`, `hostname`, `timezone`, `volume`, `quiet_hours` (start, end), `brightness`, `screen_timeout_s`, `legacy_status_enabled`.
+- FR-8.2 Fields: `wifi[]` (ssid, psk), `token`, `hostname`, `timezone`, `volume`, `quiet_hours` (start, end), `brightness`, `screen_timeout_s`, `legacy_status` (default off since 1.5.0).
+- FR-8.2a (1.5.0, re-audit N-7) Secrets are stored in NVS only: Wi-Fi passwords, the pairing token, and the relay URL and token. The SD card copy holds only preferences. A card can change preferences, but never networks, tokens or the relay.
 - FR-8.3 Must generate a random 24-character token at first boot and show it in the setup wizard and Settings.
 - FR-8.4 Must write logs to `/agentdeck/logs/`, rolling at 1 MB per file and keeping 10 files.
 

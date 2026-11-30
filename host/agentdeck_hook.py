@@ -28,8 +28,10 @@ point approvals at a server that answers "allow".
 LAN signing (v1.4.4, audit S-3/SEC-1): requests to a device ("agentdeck"
 targets) carry an HMAC of the request made with the token instead of the token
 itself, and the hook accepts a decision only with the device's HMAC over
-(approval id, decision, this request's nonce). An unsigned or wrongly signed
-decision is no decision. Hub targets use Bearer over TLS.
+(approval id, decision, this poll's nonce, the create request's nonce). v1.5.0
+(re-audit N-1): the 201 create reply is signed too, so nobody in between can
+hand the hook the id of a different approval. An unsigned or wrongly signed
+answer is no decision. Hub targets use Bearer over TLS.
 
 Hub (v1.1): when a "hub" target is configured (the relay on your server; see
 agentdeck_relay.py add-hook), events and approvals go only to the hub, which
@@ -54,14 +56,14 @@ import threading
 import time
 import urllib.parse
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 STATUS_CONNECT_S = 0.3   # HI-2
 STATUS_TOTAL_S = 1.0
 APPROVAL_CONNECT_S = 1.0
 POLL_WAIT_S = 25         # server-side long-poll length
 DETAIL_MAX_BYTES = 1024  # HI-3.2 / NFR-8
-SUMMARY_MAX_CHARS = 160
+SUMMARY_MAX_BYTES = 160  # the device's kSummaryLen - 1
 MESSAGE_MAX_CHARS = 200
 DEFAULT_APPROVAL_TIMEOUT_S = 60
 MIN_APPROVAL_TIMEOUT_S = 5
@@ -96,6 +98,8 @@ LEGACY_STATE = {
 # ---------------------------------------------------------------- config ----
 
 CONFIG_OVERRIDE = None   # --config PATH
+PROJECT_OVERRIDE = None  # --project LABEL (v1.5.0: device tasks name their card; env no longer used)
+HOST_OVERRIDE = None     # --host NAME
 _ALLOW_ENV = True        # False while running as a hook (SEC-9)
 
 
@@ -147,25 +151,51 @@ def _hmac_hex(token, text):
     return hmac.new(token.encode("utf-8"), text.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def canonical_path(path):
+    """v1.5.0 (re-audit N-9/N-15): what the device verifies: the URL-decoded
+    path, plus "?" and the decoded query parameters joined by "&" in order."""
+    raw, _, query = path.partition("?")
+    out = urllib.parse.unquote(raw)
+    params = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    if params:
+        out += "?" + "&".join("%s=%s" % kv for kv in params)
+    return out
+
+
 def sign_request(token, method, path, body=b"", ts=None, nonce=None):
-    """v1.4.4: the LAN Authorization header. `path` excludes the query string.
+    """The LAN Authorization header (v1.4.4). `path` may carry a query string;
+    it is signed in canonical form (v1.5.0).
     sig = HMAC-SHA256(token, METHOD\npath\nts\nnonce\nsha256hex(body)).
     Returns (header value, nonce)."""
     ts = int(time.time()) if ts is None else int(ts)
     nonce = nonce or os.urandom(8).hex()
-    msg = "%s\n%s\n%d\n%s\n%s" % (method.upper(), path, ts, nonce, hashlib.sha256(body or b"").hexdigest())
+    msg = "%s\n%s\n%d\n%s\n%s" % (method.upper(), canonical_path(path), ts, nonce,
+                                    hashlib.sha256(body or b"").hexdigest())
     return "AgentDeck ts=%d,nonce=%s,sig=%s" % (ts, nonce, _hmac_hex(token, msg)), nonce
 
 
-def decision_sig(token, approval_id, decision, nonce):
-    """What the device puts in X-AgentDeck-Sig for an allow/deny answer."""
-    return _hmac_hex(token, "decision\n%s\n%s\n%s" % (approval_id, decision, nonce))
+def decision_sig(token, approval_id, decision, nonce, create_nonce=""):
+    """What the device puts in X-AgentDeck-Sig for an allow/deny answer:
+    bound to this poll (`nonce`) and to the create request (`create_nonce`)."""
+    return _hmac_hex(token, "decision\n%s\n%s\n%s\n%s" % (approval_id, decision, nonce, create_nonce or ""))
 
 
-def verify_decision(token, approval_id, decision, nonce, sig):
-    if not (token and nonce and isinstance(sig, str)):
+def verify_decision(token, approval_id, decision, nonce, sig, create_nonce=None):
+    if not (token and nonce and create_nonce and isinstance(sig, str)):
         return False
-    return hmac.compare_digest(decision_sig(token, approval_id, decision, nonce), sig.strip().lower())
+    return hmac.compare_digest(decision_sig(token, approval_id, decision, nonce, create_nonce),
+                               sig.strip().lower())
+
+
+def created_sig(token, approval_id, create_nonce):
+    """v1.5.0 (N-1): the device's X-AgentDeck-Sig on the 201 create reply."""
+    return _hmac_hex(token, "created\n%s\n%s" % (approval_id, create_nonce))
+
+
+def verify_created(token, approval_id, create_nonce, sig):
+    if not (token and create_nonce and isinstance(sig, str)):
+        return False
+    return hmac.compare_digest(created_sig(token, approval_id, create_nonce), sig.strip().lower())
 
 
 def signs(target):
@@ -202,7 +232,7 @@ def request(target, method, path, body=None, connect_s=STATUS_CONNECT_S, total_s
         prefix = u.path.rstrip("/")
         nonce = None
         if token and signs(target):
-            headers["Authorization"], nonce = sign_request(token, method, prefix + path.split("?")[0], data or b"")
+            headers["Authorization"], nonce = sign_request(token, method, prefix + path, data or b"")
         elif token:
             headers["Authorization"] = "Bearer " + token
         conn.request(method, prefix + path, body=data, headers=headers)
@@ -234,7 +264,7 @@ def run_parallel(fns, total_s):
 
 def project_of(event):
     # v1.1 tasks: the relay names the card after the project, not the folder.
-    override = os.environ.get("AGENTDECK_PROJECT")
+    override = PROJECT_OVERRIDE or (os.environ.get("AGENTDECK_PROJECT") if _ALLOW_ENV else None)
     if override:
         return override[:47]
     cwd = event.get("cwd") or ""
@@ -243,7 +273,7 @@ def project_of(event):
 
 def host_name():
     # v1.3 runners: a task's card shows the runner's name (normally the hostname).
-    override = os.environ.get("AGENTDECK_HOST")
+    override = HOST_OVERRIDE or (os.environ.get("AGENTDECK_HOST") if _ALLOW_ENV else None)
     if override:
         return override[:31]
     return socket.gethostname().split(".")[0]
@@ -274,6 +304,34 @@ _SECRET_PATTERNS = [
     # Long opaque strings with letters and digits (likely keys).
     (re.compile(r"\b(?=[A-Za-z0-9_\-+/]*[0-9])(?=[A-Za-z0-9_\-+/]*[A-Za-z])[A-Za-z0-9_\-+/]{40,}={0,2}"), "***"),
 ]
+
+
+# v1.5.0 (re-audit N-3): approval cards mask only unmistakable secrets, and
+# only runs of token characters, so shell syntax ($(...), |, ;, spaces) can
+# never be hidden behind "***". Every masked byte counts as hidden_bytes, so
+# the device won't allow it and the terminal asks instead.
+_TOK = r"[A-Za-z0-9._~+/=\-]"
+_APPROVAL_PATTERNS = [   # the named group "s" is what gets masked
+    re.compile(r"\b(?P<s>sk-(?:ant-)?[A-Za-z0-9_\-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+               r"|xox[abposr]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,})"),
+    re.compile(r"(?i)\b(?:bearer|basic) (?P<s>" + _TOK + "{16,})"),
+    re.compile(r"://[A-Za-z0-9._~\-]+:(?P<s>[A-Za-z0-9._~+=\-]{4,})@"),
+]
+
+
+def mask_approval(text):
+    """-> (masked text, bytes hidden). The narrow masker for approval cards."""
+    if not isinstance(text, str):
+        return text, 0
+    hidden = 0
+    for pat in _APPROVAL_PATTERNS:
+        def repl(m):
+            nonlocal hidden
+            hidden += len(m.group("s").encode("utf-8"))
+            whole, start = m.group(0), m.start("s") - m.start(0)
+            return whole[:start] + "***" + whole[start + len(m.group("s")):]
+        text = pat.sub(repl, text)
+    return text, hidden
 
 
 def mask_secrets(text):
@@ -308,8 +366,9 @@ def summarize(tool, tool_input):
         first = next((v for v in ti.values() if isinstance(v, (str, int, float)) and str(v)), None)
         s = "%s: %s" % (tool, first) if first is not None else tool
     s = " ".join(str(s).split())  # one line
-    s = mask_secrets(s)
-    return s if len(s) <= SUMMARY_MAX_CHARS else s[: SUMMARY_MAX_CHARS - 3] + "..."
+    s, _ = mask_approval(s)       # N-3: the detail's hidden_bytes covers what's masked
+    # N-4: the device keeps 160 bytes, so clip by UTF-8 bytes, not characters.
+    return truncate_utf8(s, SUMMARY_MAX_BYTES)
 
 
 def build_detail(tool, tool_input):
@@ -319,8 +378,8 @@ def build_detail(tool, tool_input):
 
 def build_detail_full(tool, tool_input):
     """-> (detail, hidden_bytes): the shown text and how many bytes of the
-    masked input it leaves out (v1.4.4, audit S-4: the device won't allow
-    something it can't show in full)."""
+    input it doesn't show, cut off or masked (v1.4.4 S-4, v1.5.0 N-3: the
+    device won't allow something it can't show in full)."""
     ti = tool_input if isinstance(tool_input, dict) else {"input": tool_input}
     parts = []
     if tool in ("Bash", "PowerShell") and isinstance(ti.get("command"), str):
@@ -337,10 +396,10 @@ def build_detail_full(tool, tool_input):
         parts.append(str(ti.get("content", "")))
     else:
         parts.append(json.dumps(ti, indent=1, ensure_ascii=False, default=str))
-    full = mask_secrets("\n".join(parts))
+    full, masked = mask_approval("\n".join(parts))
     shown = truncate_utf8(full, DETAIL_MAX_BYTES)
     hidden = 0 if shown == full else len(full.encode("utf-8")) - len(shown[:-3].encode("utf-8"))
-    return shown, hidden
+    return shown, hidden + masked
 
 
 # --------------------------------------------------------- status events ----
@@ -482,12 +541,19 @@ class Bridge:
         }
         if hidden:
             body["hidden_bytes"] = hidden
+        created = {}
         status, resp = request(self.target, "POST", "/api/v1/approvals", body,
-                               connect_s=self.connect_s, total_s=self.connect_s + 3.0)
+                               connect_s=self.connect_s, total_s=self.connect_s + 3.0, info=created)
         if status != 201 or not isinstance(resp, dict) or not resp.get("id"):
             log_error("approval create failed: HTTP %s" % status)
             return None
         self.approval_id = str(resp["id"])
+        create_nonce = created.get("nonce")
+        if signs(self.target) and not verify_created(self.target.get("token"), self.approval_id,
+                                                     create_nonce, created.get("sig")):
+            log_error("unsigned or forged create reply for %s: ignored" % self.approval_id)
+            self.cancel()
+            return None   # N-1: the id may belong to another request
         deadline = time.monotonic() + self.timeout_s + APPROVAL_GRACE_S
         failures = 0
         while time.monotonic() < deadline:
@@ -509,7 +575,8 @@ class Bridge:
                 break
             decision = resp.get("decision")
             if decision in ("allow", "deny") and signs(self.target) and not verify_decision(
-                    self.target.get("token"), self.approval_id, decision, info.get("nonce"), info.get("sig")):
+                    self.target.get("token"), self.approval_id, decision, info.get("nonce"), info.get("sig"),
+                    create_nonce):
                 log_error("unsigned or forged %s for %s: ignored" % (decision, self.approval_id))
                 break      # no decision (cancel below); the terminal asks (S-3)
             if decision in ("allow", "deny"):
@@ -633,10 +700,10 @@ def run_hook(stdin=None, stdout=None):
 def _run_hook(stdin=None, stdout=None):
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
-    # Set by the chat relay for its own claude processes, so device chats don't
-    # show up as sessions on the device. No output = no decision.
-    if os.environ.get("AGENTDECK_DISABLE") == "1":
-        return 0
+    # v1.5.0 (re-audit N-14): AGENTDECK_DISABLE / PROJECT / HOST from the
+    # environment are ignored here, so a repo's settings can't relabel its
+    # cards or take the device out of the loop. (Device chats load no hooks:
+    # the relay runs them with --setting-sources "".)
     try:
         event = json.loads(stdin.read() or "{}")
     except ValueError:
@@ -660,13 +727,20 @@ def _run_hook(stdin=None, stdout=None):
 
 
 def main(argv=None):
-    global CONFIG_OVERRIDE
+    global CONFIG_OVERRIDE, PROJECT_OVERRIDE, HOST_OVERRIDE
     argv = list(sys.argv[1:] if argv is None else argv)
-    if "--config" in argv:            # the hook's own config path, on its command line
-        i = argv.index("--config")
-        if i + 1 < len(argv):
-            CONFIG_OVERRIDE = argv[i + 1]
-            del argv[i:i + 2]
+    for flag in ("--config", "--project", "--host"):   # set on the hook's command line
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 < len(argv):
+                val = argv[i + 1]
+                if flag == "--config":
+                    CONFIG_OVERRIDE = val
+                elif flag == "--project":
+                    PROJECT_OVERRIDE = val
+                else:
+                    HOST_OVERRIDE = val
+                del argv[i:i + 2]
     if not argv or argv[0] == "hook":
         try:
             return run_hook()

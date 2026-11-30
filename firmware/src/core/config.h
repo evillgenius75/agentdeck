@@ -63,7 +63,15 @@ bool parseConfig(const char* json, size_t len, Config& c);
 int pickConfigCopy(bool sdOk, uint32_t sdGen, bool nvsOk, uint32_t nvsGen);
 
 // Serialise to JSON. Returns bytes written (0 if buf is too small).
-size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty = true);
+// `withSecrets` false (the SD card copy, v1.5.0 re-audit N-7): no Wi-Fi
+// passwords, pairing token or relay URL/token; secrets live in NVS only.
+size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty = true, bool withSecrets = true);
+
+// v1.5.0 (N-7): copy only the non-secret preferences from `src` (an SD card
+// copy) into `dst` (the NVS config). Wi-Fi, tokens and relay stay as they are.
+void applyPreferences(Config& dst, const Config& src);
+// True if `c` carries any secret (a card written by firmware before 1.5.0).
+bool hasSecrets(const Config& c);
 
 // Add or update a network (matched by SSID). Returns false if the list is full.
 bool upsertNetwork(Config& c, const char* ssid, const char* psk);

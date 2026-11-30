@@ -19,6 +19,7 @@ Standard library only.
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -132,12 +133,18 @@ def reply_page(meta, reply, offset):
     return 200, body
 
 
-def hook_settings(python, hook_path, config_path=None):
+def hook_settings(python, hook_path, config_path=None, project=None, host=None):
     # v1.4.4: the hook ignores AGENTDECK_CONFIG when run as a hook, so the
-    # task's own hook config is passed on its command line.
+    # task's own hook config is passed on its command line. v1.5.0 (re-audit
+    # N-14): so are the card's project and host labels, which the hook no
+    # longer takes from the environment.
     cmd = '"%s" "%s"' % (python, hook_path)
     if config_path:
         cmd += ' --config "%s"' % config_path
+    if project:
+        cmd += " --project " + shlex.quote(project)
+    if host:
+        cmd += " --host " + shlex.quote(host)
     hooks = {e: [{"hooks": [{"type": "command", "command": cmd, "timeout": 10}]}] for e in STATUS_EVENTS}
     hooks["PermissionRequest"] = [{"hooks": [{"type": "command", "command": cmd,
                                               "timeout": APPROVAL_TIMEOUT_S + 30}]}]
@@ -251,7 +258,7 @@ class Tasks:
             json.dump(cfg, f)
         os.replace(tmp, self.hook_config_path)
 
-    def command(self, session_id, prompt, model=None):
+    def command(self, session_id, prompt, model=None, project=None):
         args = [self.claude_path(), "-p", "--output-format", "stream-json", "--verbose"]
         if model:
             if not MODEL_RE.match(model):          # explicit checks: asserts vanish under python -O
@@ -261,7 +268,8 @@ class Tasks:
                 "--permission-mode", "manual",
                 "--setting-sources", "",           # no user/project/local settings (audit S-2)
                 "--strict-mcp-config",             # and no MCP servers
-                "--settings", json.dumps(hook_settings(self.python, self.hook_path, self.hook_config_path)),
+                "--settings", json.dumps(hook_settings(self.python, self.hook_path, self.hook_config_path,
+                                                       project, self.host)),
                 "--session-id", session_id,
                 "--", prompt]
         if any(f in a for a in args[:-1] for f in FORBIDDEN_FLAGS):
@@ -299,12 +307,12 @@ class Tasks:
             env = dict(self.base_env())
             for k in ("AGENTDECK_DISABLE", "AGENTDECK_URL", "AGENTDECK_TOKEN"):
                 env.pop(k, None)
-            env["AGENTDECK_CONFIG"] = self.hook_config_path
-            env["AGENTDECK_PROJECT"] = card_title(name, model)   # "website / haiku"
-            if self.host:
-                env["AGENTDECK_HOST"] = self.host
+            env["AGENTDECK_CONFIG"] = self.hook_config_path   # for the CLI; the hook uses --config
+            for k in ("AGENTDECK_PROJECT", "AGENTDECK_HOST"):
+                env.pop(k, None)
             try:
-                task.proc = subprocess.Popen(self.command(tid, prompt, model), cwd=cwd, env=env,
+                task.proc = subprocess.Popen(self.command(tid, prompt, model, card_title(name, model)),
+                                             cwd=cwd, env=env,
                                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                              stderr=subprocess.PIPE, start_new_session=True)
             except OSError as e:

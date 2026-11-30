@@ -27,6 +27,12 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "host"))
 from agentdeck_hook import sign_request  # noqa: E402
 
+
+def _signed_path(url):
+    """Path plus query: both are signed (v1.5.0)."""
+    u = urllib.parse.urlsplit(url)
+    return u.path + ("?" + u.query if u.query else "")
+
 PROJECTS = ["agentdeck", "website", "infra", "ml-pipeline", "docs", "mobile-app", "billing", "search"]
 TOOLS = ["Read", "Edit", "Bash", "Grep", "Write", "WebFetch", "Glob", "Task"]
 
@@ -39,7 +45,7 @@ class Deck:
     def request(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.url + path, data=data, method=method)
-        req.add_header("Authorization", sign_request(self.token, method, urllib.parse.urlsplit(self.url + path).path,
+        req.add_header("Authorization", sign_request(self.token, method, _signed_path(self.url + path),
                                                      data or b"")[0])
         if data is not None:
             req.add_header("Content-Type", "application/json")

@@ -172,22 +172,34 @@ AuthResult verifyRequest(const char* token, const char* header, const char* meth
   return AuthResult::Ok;
 }
 
-void decisionSig(const char* token, const char* id, const char* decision, const char* nonce, char out[65]) {
-  char msg[160];
-  int n = snprintf(msg, sizeof(msg), "decision\n%s\n%s\n%s", id, decision, nonce);
+void decisionSig(const char* token, const char* id, const char* decision, const char* pollNonce,
+                 const char* createNonce, char out[65]) {
+  char msg[192];
+  int n = snprintf(msg, sizeof(msg), "decision\n%s\n%s\n%s\n%s", id, decision, pollNonce,
+                   createNonce ? createNonce : "");
   if (n < 0 || (size_t)n >= sizeof(msg)) n = sizeof(msg) - 1;
   hmacSha256Hex(token, msg, (size_t)n, out);
 }
 
-bool NonceRing::seen(const char* nonce) const {
+void createdSig(const char* token, const char* id, const char* createNonce, char out[65]) {
+  char msg[96];
+  int n = snprintf(msg, sizeof(msg), "created\n%s\n%s", id, createNonce ? createNonce : "");
+  if (n < 0 || (size_t)n >= sizeof(msg)) n = sizeof(msg) - 1;
+  hmacSha256Hex(token, msg, (size_t)n, out);
+}
+
+bool NonceRing::replayed(const char* nonce, uint32_t ts) const {
+  if (floor_ && ts <= floor_) return true;  // the evicted entry itself may have this second
   for (auto& r : ring_)
     if (r[0] && strncmp(r, nonce, kNonceLen) == 0) return true;
   return false;
 }
 
-void NonceRing::add(const char* nonce) {
+void NonceRing::add(const char* nonce, uint32_t ts) {
+  if (ring_[next_][0]) raiseFloor(ts_[next_]);  // evicted: older requests can't be checked any more
   memcpy(ring_[next_], nonce, kNonceLen);
   ring_[next_][kNonceLen] = 0;
+  ts_[next_] = ts;
   next_ = (next_ + 1) % kNonceRing;
 }
 

@@ -29,7 +29,7 @@ void setDefaults(Config& c) {
   c.quietEndMin = -1;
   c.brightness = 12;
   c.screenTimeoutS = 300;
-  c.legacyStatusEnabled = true;
+  c.legacyStatusEnabled = false;  // v1.5.0 (re-audit N-5): opt-in
   c.hubEnabled = true;
 }
 
@@ -126,7 +126,9 @@ bool parseConfig(const char* json, size_t len, Config& c) {
   int st = o["screen_timeout_s"] | -1;
   if (st >= 0 && st <= 3600) c.screenTimeoutS = (uint16_t)st;
 
-  if (o["legacy_status_enabled"].is<bool>()) c.legacyStatusEnabled = o["legacy_status_enabled"];
+  // v1.5.0 (N-5): a new key, so devices that saved the old default (true)
+  // fall back to off.
+  if (o["legacy_status"].is<bool>()) c.legacyStatusEnabled = o["legacy_status"];
   if (o["hub_enabled"].is<bool>()) c.hubEnabled = o["hub_enabled"];
   if (validModel(o["chat_model"] | "")) copyStr(c.chatModel, sizeof(c.chatModel), o["chat_model"] | "");
   if (validModel(o["task_model"] | "")) copyStr(c.taskModel, sizeof(c.taskModel), o["task_model"] | "");
@@ -141,16 +143,41 @@ bool parseConfig(const char* json, size_t len, Config& c) {
   return true;
 }
 
-size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty) {
+void applyPreferences(Config& dst, const Config& src) {
+  copyStr(dst.hostname, sizeof(dst.hostname), src.hostname);
+  copyStr(dst.timezone, sizeof(dst.timezone), src.timezone);
+  dst.volume = src.volume;
+  dst.quietStartMin = src.quietStartMin;
+  dst.quietEndMin = src.quietEndMin;
+  dst.brightness = src.brightness;
+  dst.screenTimeoutS = src.screenTimeoutS;
+  dst.legacyStatusEnabled = src.legacyStatusEnabled;
+  dst.hubEnabled = src.hubEnabled;
+  copyStr(dst.chatModel, sizeof(dst.chatModel), src.chatModel);
+  copyStr(dst.taskModel, sizeof(dst.taskModel), src.taskModel);
+}
+
+bool hasSecrets(const Config& c) {
+  if (c.token[0] || c.relayUrl[0] || c.relayToken[0]) return true;
+  for (uint8_t i = 0; i < c.wifiCount; i++)
+    if (c.wifi[i].psk[0]) return true;
+  return false;
+}
+
+size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty, bool withSecrets) {
   JsonDocument doc;
-  JsonArray nets = doc["wifi"].to<JsonArray>();
-  for (uint8_t i = 0; i < c.wifiCount; i++) {
-    JsonObject n = nets.add<JsonObject>();
-    n["ssid"] = c.wifi[i].ssid;
-    n["psk"] = c.wifi[i].psk;
-    n["last_success"] = c.wifi[i].lastSuccess;
+  if (withSecrets) {
+    JsonArray nets = doc["wifi"].to<JsonArray>();
+    for (uint8_t i = 0; i < c.wifiCount; i++) {
+      JsonObject n = nets.add<JsonObject>();
+      n["ssid"] = c.wifi[i].ssid;
+      n["psk"] = c.wifi[i].psk;
+      n["last_success"] = c.wifi[i].lastSuccess;
+    }
+    doc["token"] = c.token;
+  } else {
+    doc["secrets"] = "kept on the device (Wi-Fi, pairing and relay are set there or over USB)";
   }
-  doc["token"] = c.token;
   doc["hostname"] = c.hostname;
   doc["timezone"] = c.timezone;
   doc["volume"] = kVolumeNames[(uint8_t)c.volume];
@@ -165,12 +192,12 @@ size_t serializeConfig(const Config& c, char* buf, size_t cap, bool pretty) {
   }
   doc["brightness"] = c.brightness;
   doc["screen_timeout_s"] = c.screenTimeoutS;
-  doc["legacy_status_enabled"] = c.legacyStatusEnabled;
+  doc["legacy_status"] = c.legacyStatusEnabled;
   doc["hub_enabled"] = c.hubEnabled;
   doc["chat_model"] = c.chatModel;
   doc["task_model"] = c.taskModel;
   doc["gen"] = c.gen;
-  if (c.relayUrl[0]) {
+  if (withSecrets && c.relayUrl[0]) {
     doc["relay"]["url"] = c.relayUrl;
     doc["relay"]["token"] = c.relayToken;
   }

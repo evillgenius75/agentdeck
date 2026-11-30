@@ -112,6 +112,7 @@ static uint32_t s_oShownMs = 0;
 static core::KeyGuard s_kg;   // approval modal
 static core::KeyGuard s_okg;  // firmware prompt
 static lv_obj_t *s_mNote, *s_mYes;
+static bool s_mSeenAll = false;  // v1.5.0 (N-4): the body has been scrolled to its end
 static void otaDecide(bool install, core::DecidedVia via);
 static void otaKey(bool install);
 static bool s_oNeedsHold = false;  // v1.4.4: downgrade or other project: Install needs the 1 s hold
@@ -377,7 +378,8 @@ static void buildModal(lv_obj_t* scr) {
   lv_obj_center(yes);
   s_mYes = yes;
   lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) {
-    if (!s_appr.hiddenBytes) s_hold.press(millis());  // S-4: not shown in full, can't be allowed here
+    // S-4: not shown in full, can't be allowed here; N-4: nor before it was all on screen.
+    if (!s_appr.hiddenBytes && s_mSeenAll) s_hold.press(millis());
   }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.release(); }, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(s_mAllow, [](lv_event_t*) { s_hold.release(); }, LV_EVENT_PRESS_LOST, nullptr);
@@ -668,12 +670,15 @@ static bool refreshApproval(uint32_t now) {
     return !wasId || !f || strcmp(prevId, f->id) != 0;
   });
   if (changed && s_apprActive) {
+    // N-13: a text field had the keyboard, so the user may be mid-sentence.
+    bool textOpen = reason::active() || textentry::active() || chat::active() || wizard::active();
     reason::finishNow();  // a new approval takes the screen: send any reason typed so far
     s_modalShownMs = now;
-    s_kg.onShow(now);     // typing just before this? then its keys start locked (S-1)
+    s_kg.onShow(now, textOpen);  // typing just before this, or typing context? keys start locked (S-1)
     s_hold.reset(now);
     chat::cancelVoice();  // FR-10.5: approvals come first
     lv_obj_scroll_to_y(s_mBody, 0, LV_ANIM_OFF);
+    s_mSeenAll = false;
     logger::printf("[approval] showing %s %s: %s\n", s_appr.id, s_appr.tool, s_appr.summary);
   }
   if (!s_apprActive) s_hold.release();
@@ -694,6 +699,12 @@ static void renderModal(uint32_t now) {
   setText(s_mProject, buf);
   setText(s_mSummary, s_appr.summary[0] ? s_appr.summary : "(no summary)");
   setText(s_mDetail, s_appr.detail);
+  // N-4: allow only once everything has been on screen (the body fits, or
+  // it has been scrolled to the end). Latched per approval.
+  if (!s_mSeenAll) {
+    lv_obj_update_layout(s_mBody);
+    s_mSeenAll = lv_obj_get_scroll_bottom(s_mBody) <= 2;
+  }
   // FR-6.1 / S-1: keys arm after a pause in typing; dim the footer until then.
   bool armed = s_kg.armed(now);
   lv_obj_set_style_opa(s_mFoot, armed || s_kg.locked() ? LV_OPA_COVER : LV_OPA_30, 0);
@@ -705,9 +716,12 @@ static void renderModal(uint32_t now) {
   } else if (s_kg.locked()) {
     setText(s_mNote, LV_SYMBOL_KEYBOARD " Keys locked while you type: click the trackball to use Y / N");
     lv_obj_set_style_text_color(s_mNote, lv_color_hex(theme::kAmber), 0);
+  } else if (!s_mSeenAll) {
+    setText(s_mNote, LV_SYMBOL_DOWN " More below: scroll to the end to allow");
+    lv_obj_set_style_text_color(s_mNote, lv_color_hex(theme::kAmber), 0);
   }
-  show(s_mNote, s_appr.hiddenBytes || s_kg.locked());
-  setText(s_mYes, s_appr.hiddenBytes ? "Terminal only" : "Y  /  hold: allow");
+  show(s_mNote, s_appr.hiddenBytes || s_kg.locked() || !s_mSeenAll);
+  setText(s_mYes, s_appr.hiddenBytes ? "Terminal only" : s_mSeenAll ? "Y  /  hold: allow" : "Scroll to allow");
 }
 
 static void render(uint32_t now) {
@@ -918,6 +932,10 @@ static void modalInput(int k, const input::Trackball& tb, uint32_t now, bool arm
   }
   if (c == 'y' && s_appr.hiddenBytes) {
     toast("Not shown in full: answer it in the terminal");
+    return;
+  }
+  if (c == 'y' && !s_mSeenAll) {  // N-4
+    toast("Scroll to the end first");
     return;
   }
   decideFront(c == 'y', core::DecidedVia::Key, now);

@@ -71,7 +71,7 @@ python3 -m pytest host/tests
    python3 host/install.py
    ```
 
-   It asks for the URL and token, checks that the device accepts them, shows the change to `~/.claude/settings.json`, and asks before writing (with a backup). The token is stored in `~/.agentdeck/config.json` (mode 600). Undo it with `python3 host/uninstall.py` (add `--purge` to delete `~/.agentdeck`). Set `AGENTDECK_DISABLE=1` in an environment to keep a particular Claude Code run off the device.
+   It asks for the URL and token, checks that the device accepts them, shows the change to `~/.claude/settings.json`, and asks before writing (with a backup). The token is stored in `~/.agentdeck/config.json` (mode 600). Undo it with `python3 host/uninstall.py` (add `--purge` to delete `~/.agentdeck`). Since 1.5.0 the hook ignores `AGENTDECK_DISABLE`, `AGENTDECK_PROJECT` and `AGENTDECK_HOST` from the environment, so a project's settings can't relabel its cards or take the device out of the loop. To keep a run off the device, uninstall the hook or run Claude Code with `--setting-sources` that leave out your user settings.
 
 ## Chat relay and speech-to-text (optional)
 
@@ -220,6 +220,11 @@ Then, in chat on the device, type `/task`, pick the project, and type or say wha
 
 Typing can't answer a prompt (v1.4.4). Y and N work only after 800 ms with no keypress, counted from when the prompt appears and from every key since. If you were typing in the 2 s before it appeared (a chat message, a deny reason), its keys start **locked**: the prompt says so, and a trackball click unlocks them. Touch is unchanged: tap Deny, or hold Allow for 1 s (ignored in the first 500 ms).
 
+Since 1.5.0:
+- **Keys start locked when a text field is open.** If chat, a task, a deny reason or the setup wizard had the keyboard, the prompt's keys start locked however long you'd paused.
+- **Scroll to the end before allowing.** If the details are longer than the screen, Allow (Y or the hold) works only once you've scrolled to the end. Deny always works.
+- **Masked secrets block Allow.** A well-known secret (an API key or a Bearer token) is masked on the card, and that card can only be allowed in the terminal.
+
 When a request is too long to show in full on the device (over 1 KB of input), the prompt says how many bytes aren't shown and Allow is disabled; deny on the device or answer in the terminal.
 
 ## Firmware updates over Wi-Fi
@@ -256,7 +261,14 @@ Port 8080, JSON. Since v1.4.4 every request except `GET /api/v1/health` and the 
 Authorization: AgentDeck ts=<unix time>,nonce=<16 hex>,sig=<hex HMAC-SHA256(token, METHOD\npath\nts\nnonce\nsha256hex(body))>
 ```
 
-A wrong signature, a reused nonce or a time more than 2 minutes off gets 401 (`Bearer` is no longer accepted). An allow or deny answer to `GET /api/v1/approvals/{id}` carries `X-AgentDeck-Sig: HMAC-SHA256(token, "decision\n" + id + "\n" + decision + "\n" + nonce)` for that request's nonce, and the hook ignores an answer without it. `sign_request` in `host/agentdeck_hook.py` does the signing for the tools. The API refuses phones on the Wi-Fi sign-in pass-through (403). Bodies over 8 KB get 413, malformed JSON gets 400.
+A wrong signature, a reused nonce, a timestamp no newer than the oldest request the device has forgotten, or a time more than 2 minutes off gets 401 (`Bearer` is no longer accepted).
+
+Since 1.5.0:
+- **What `path` means:** the URL-decoded path, plus `?` and the decoded query parameters joined by `&` in order.
+- **Signed create reply:** the 201 reply to `POST /api/v1/approvals` carries `X-AgentDeck-Sig: HMAC(token, "created\n" + id + "\n" + createNonce)`.
+- **Signed decisions:** an allow or deny answer to `GET /api/v1/approvals/{id}` carries `X-AgentDeck-Sig: HMAC(token, "decision\n" + id + "\n" + decision + "\n" + pollNonce + "\n" + createNonce)`. Here `createNonce` is the nonce of the request that created the approval. The hook ignores either answer without a valid signature.
+- **Clock required:** approval creates and OTA uploads get 503 until the device has set its clock by NTP.
+- **OTA signing:** an OTA request signs its `X-Firmware-Signature` header value as its body. `sign_request` in `host/agentdeck_hook.py` does the signing for the tools. The API refuses phones on the Wi-Fi sign-in pass-through (403). Bodies over 8 KB get 413, malformed JSON gets 400.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -269,7 +281,7 @@ A wrong signature, a reused nonce or a time more than 2 minutes off gets 401 (`B
 | DELETE | `/api/v1/approvals/{id}` | Cancel (answered in the terminal instead). |
 | POST | `/api/v1/ota` | Raw `firmware.bin`, headers `X-Firmware-Version`, `X-Firmware-MD5`, `X-Firmware-Signature`. 202 when it's stored; the device checks the signature, then asks. |
 | GET | `/api/v1/ota` | `idle`, `receiving`, `awaiting_confirmation`, `installing`, `declined` or `failed` (with `reason`). |
-| POST/GET | `/status` | Legacy Pi Zero format `{"state","text","source"}`, no token. Can be turned off in Settings. |
+| POST/GET | `/status` | Legacy Pi Zero format `{"state","text","source"}`, no token. **Off by default since 1.5.0** (turn it on in Settings). `GET` returns only `source`, `state` and `elapsed_s`, never prompt or reply text. |
 
 Examples:
 

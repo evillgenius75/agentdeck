@@ -105,8 +105,32 @@ static bool fromSoftAp(AsyncWebServerRequest* req) {
 // 401). `body` is what the signature's body hash covers (empty for GET,
 // DELETE and the OTA image, which carries its own signature). On success
 // `nonceOut` (17 bytes, may be null) gets the request's nonce.
+// v1.5.0 (re-audit N-9/N-15): the signed path is the URL-decoded path, plus
+// "?" and the decoded query parameters joined by "&" in received order.
+static String signedPath(AsyncWebServerRequest* req) {
+  String p = req->url();
+  bool first = true;
+  for (size_t i = 0; i < req->params(); i++) {
+    const AsyncWebParameter* q = req->getParam(i);
+    if (!q || q->isPost() || q->isFile()) continue;
+    p += first ? '?' : '&';
+    p += q->name();
+    p += '=';
+    p += q->value();
+    first = false;
+  }
+  return p;
+}
+
 static int checkAuth(AsyncWebServerRequest* req, const char* body, size_t len, char* nonceOut = nullptr) {
   if (fromSoftAp(req)) return 403;
+  // v1.5.0 (N-2): after a reboot the nonce ring is empty, so nothing signed
+  // before the first NTP time this boot is accepted.
+  static bool s_floored = false;
+  if (!s_floored && app::epochNow()) {
+    s_nonces.raiseFloor(app::epochNow() - 2);
+    s_floored = true;
+  }
   uint32_t ip = remoteIp(req);
   uint32_t now = millis();
   if (s_limiter.blocked(ip, now)) return 429;
@@ -115,14 +139,14 @@ static int checkAuth(AsyncWebServerRequest* req, const char* body, size_t len, c
   core::sha256Hex(body ? body : "", body ? len : 0, bodySha);
   core::SignedAuth a;
   core::AuthResult r = core::verifyRequest(app::config().token, h ? h->value().c_str() : nullptr,
-                                           req->methodToString(), req->url().c_str(), bodySha, app::epochNow(), &a);
-  if (r == core::AuthResult::Ok && s_nonces.seen(a.nonce)) r = core::AuthResult::Replay;
+                                           req->methodToString(), signedPath(req).c_str(), bodySha, app::epochNow(), &a);
+  if (r == core::AuthResult::Ok && s_nonces.replayed(a.nonce, a.ts)) r = core::AuthResult::Replay;
   if (r != core::AuthResult::Ok) {
     s_limiter.recordFailure(ip, now);
     s_authFailures++;
     return 401;
   }
-  s_nonces.add(a.nonce);
+  s_nonces.add(a.nonce, a.ts);
   if (nonceOut) memcpy(nonceOut, a.nonce, core::kNonceLen + 1);
   return 0;
 }
@@ -287,7 +311,8 @@ static String idFromUrl(AsyncWebServerRequest* req, const char* prefix) {
 }
 
 // `nonce` (the poll request's): an allow/deny answer carries the device's
-// HMAC over (id, decision, nonce), which the hook requires (S-3).
+// HMAC over (id, decision, poll nonce, create nonce), which the hook
+// requires (S-3; v1.5.0 N-1 binds it to the create request).
 static void sendApproval(AsyncWebServerRequest* req, const core::Approval& a, const char* nonce = nullptr) {
   JsonDocument d;
   core::writeApproval(a, app::nowMs(), d.to<JsonObject>());
@@ -297,7 +322,7 @@ static void sendApproval(AsyncWebServerRequest* req, const core::Approval& a, co
   const char* decision = d["decision"] | "";
   if (nonce && nonce[0] && (!strcmp(decision, "allow") || !strcmp(decision, "deny"))) {
     char sig[65];
-    core::decisionSig(app::config().token, a.id, decision, nonce, sig);
+    core::decisionSig(app::config().token, a.id, decision, nonce, a.createNonce, sig);
     resp->addHeader("X-AgentDeck-Sig", sig);
   }
   req->send(resp);
@@ -316,6 +341,7 @@ static bool lookupApproval(const char* id, core::Approval* out) {
       out->reasonOpen = a->reasonOpen;
       out->reasonUntilMs = a->reasonUntilMs;
       memcpy(out->message, a->message, sizeof(out->message));
+      memcpy(out->createNonce, a->createNonce, sizeof(out->createNonce));
     }
     return a != nullptr;
   });
@@ -323,7 +349,12 @@ static bool lookupApproval(const char* id, core::Approval* out) {
 
 static void handleApprovalCreate(AsyncWebServerRequest* req) {
   s_requests++;
-  if (!authorize(req)) return;
+  char nonce[core::kNonceLen + 1] = {0};
+  if (!authorize(req, nonce)) return;
+  if (!app::epochNow()) {  // v1.5.0 (N-2): no replay floor until the clock is set
+    sendError(req, 503, "clock not set");
+    return;
+  }
   Body* b = requireBody(req);
   if (!b) return;
   std::unique_ptr<core::ApprovalBody> ab(new core::ApprovalBody());
@@ -332,6 +363,7 @@ static void handleApprovalCreate(AsyncWebServerRequest* req) {
     sendError(req, 400, parseError(ps));
     return;
   }
+  ab->req.createNonce = nonce;
   char id[core::kApprovalIdLen];
   if (approvals::create(ab->req, id, sizeof(id)) != approvals::CreateResult::Ok) {
     sendError(req, 503, "too many pending approvals");
@@ -340,7 +372,13 @@ static void handleApprovalCreate(AsyncWebServerRequest* req) {
   app::notify(app::Change::Sessions);
   JsonDocument d;
   d["id"] = id;
-  sendJson(req, 201, d);
+  String out;
+  serializeJson(d, out);
+  AsyncWebServerResponse* resp = req->beginResponse(201, "application/json", out);
+  char sig[65];
+  core::createdSig(app::config().token, id, nonce, sig);  // N-1: the hook checks the id is for its request
+  resp->addHeader("X-AgentDeck-Sig", sig);
+  req->send(resp);
 }
 
 static void handleApprovalGet(AsyncWebServerRequest* req) {
@@ -448,13 +486,21 @@ static void otaBody(AsyncWebServerRequest* req, uint8_t* data, size_t len, size_
     r = (OtaReq*)calloc(1, sizeof(OtaReq));
     req->_tempObject = r;
     if (!r) return;
-    if (int a = checkAuth(req, nullptr, 0)) {  // the image itself is ECDSA-signed (SEC-2)
-      r->code = a;
-      return;
-    }
     const AsyncWebHeader* v = req->getHeader("X-Firmware-Version");
     const AsyncWebHeader* m = req->getHeader("X-Firmware-MD5");
     const AsyncWebHeader* g = req->getHeader("X-Firmware-Signature");
+    // The image is ECDSA-signed (SEC-2); v1.5.0 (N-9): the request signature
+    // covers that signature header, so a captured request can't carry another image.
+    const char* gs = g ? g->value().c_str() : "";
+    if (int a = checkAuth(req, gs, strlen(gs))) {
+      r->code = a;
+      return;
+    }
+    if (!app::epochNow()) {  // N-2: no replay floor until the clock is set
+      r->code = 503;
+      snprintf(r->err, sizeof(r->err), "clock not set");
+      return;
+    }
     if (!ota::uploadStart(total, v ? v->value().c_str() : "", m ? m->value().c_str() : nullptr,
                           g ? g->value().c_str() : nullptr, r->err, sizeof(r->err))) {
       r->code = ota::state() == core::OtaState::Receiving || ota::state() == core::OtaState::Awaiting ? 409 : 400;

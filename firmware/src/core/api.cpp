@@ -187,7 +187,7 @@ void writeLegacySessions(const SessionStore& store, uint32_t nowMs, JsonArray ou
     o["source"] = s.project;
     // Legacy clients only know five states.
     o["state"] = s.state == State::Approval ? "waiting" : stateName(s.state);
-    o["text"] = s.lastMessage;
+    // v1.5.0 (re-audit N-5): no prompt or reply text; this endpoint has no auth.
     o["elapsed_s"] = (nowMs - s.stateSinceMs) / 1000;
   }
 }
