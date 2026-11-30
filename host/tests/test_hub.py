@@ -468,7 +468,11 @@ def test_long_polls_are_capped_per_token(server):
     assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.device)[0] == 200  # device: uncapped
     server.relay.unhold(key)
     assert call(server, "GET", "/api/v1/approvals/%s?wait=1" % aid, server.hook)[0] == 200
-    assert server.relay.holds == {key: relay.MAX_HOLDS_PER_TOKEN - 1}    # the poll gave its place back
+    # The poll gives its place back after its reply is written: wait for it.
+    deadline = time.monotonic() + 2
+    while server.relay.holds != {key: relay.MAX_HOLDS_PER_TOKEN - 1} and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.relay.holds == {key: relay.MAX_HOLDS_PER_TOKEN - 1}
     for _ in range(relay.MAX_HOLDS_PER_TOKEN - 1):
         server.relay.unhold(key)
     assert server.relay.holds == {}
