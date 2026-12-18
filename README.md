@@ -114,7 +114,7 @@ The relay also acts as a hub: hooks send cards and approvals to it, and the devi
    It asks for the hub URL (the same Funnel URL the device uses for chat) and that computer's hook token. `install.py --remove-hub` goes back to the local device.
 3. On the device, **S → Hub (any network)** is On by default once a chat server is set. The status bar shows a loop icon: green when connected, amber while connecting.
 
-The relay token is the device's token: only it can receive the stream and answer approvals. Hook tokens can send cards and ask for approvals, but never answer them. If no device is connected, an approval goes straight to the terminal prompt.
+The relay token is the device's token: only it can receive the stream and answer approvals. Hook tokens can send cards and ask for approvals, but never answer them. If the device hasn't been heard from in 90 s (for example, it's switched off), an approval goes straight to the terminal prompt. After a shorter drop, such as a Wi-Fi blip or a reboot, the hub holds it and the device shows it when it reconnects.
 
 ## Choosing a model (v1.4)
 

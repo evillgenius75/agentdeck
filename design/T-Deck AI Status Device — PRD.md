@@ -247,7 +247,7 @@ Built with LVGL 9 at 320 × 240, landscape. Dark theme. State colours: working =
 
 - FR-11.1 The relay also serves the device's event and approval API as a hub. Hooks configured with a hub target send there instead of to the LAN device; the device keeps one HTTPS stream open to the relay, receives a replay of recent events and pending approvals on connect, and sends decisions back.
 - FR-11.2 The relay token is the device token: only it may read the stream or decide. Each computer gets its own hook token, which can post events and create, poll and cancel approvals but never decide.
-- FR-11.3 An approval created while no device is connected is refused, so the terminal prompt appears at once. Each approval can be decided once, and never after it expires. Hub state is in memory only.
+- FR-11.3 An approval is refused at once if the device hasn't been heard from in 90 s (it sends a heartbeat every 10 s), so the terminal prompt appears without delay. Within 90 s of a drop (a Wi-Fi blip, reboot or OTA), it is held for the device's return and expires to the terminal as usual (v1.5.1). Each approval can be decided once, and never after it expires. Hub state is in memory only.
 
 ### FR-12 Tasks (added in v1.1)
 

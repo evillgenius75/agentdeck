@@ -482,7 +482,7 @@ def test_transcribe_adpcm_forwards_l16(server, fake_stt):
 # ---- v1.5 (2026-11-29 re-audit) ---------------------------------------------------
 
 def test_relay_version():
-    assert relay.VERSION == "0.6.0"
+    assert relay.VERSION == "0.6.1"
 
 
 def test_trickling_client_is_dropped(server, monkeypatch):

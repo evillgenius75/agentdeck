@@ -24,6 +24,7 @@ stream for the device, so it works on any network.
   GET  /api/v1/stream                        device token only (NDJSON)
   POST /api/v1/approvals/{id}/decision       device token only
   POST /api/v1/device-health                 device token only (its /health, every 5 min)
+  POST /api/v1/device-alive                  device token only: heartbeat every 10 s (v1.5.1)
   GET  /api/v1/device-health                 hook or device token -> {"age_s", "health"}
   POST /api/v1/usage {"host","rate_limits"}  hook/runner/device: plan limits (v1.4), streamed to the device
   GET  /api/v1/health                        no auth
@@ -93,7 +94,7 @@ import agentdeck_tasks  # noqa: E402  (v1.1: tasks started from the device)
 import agentdeck_runners  # noqa: E402  (v1.3: tasks on any of your computers)
 from agentdeck_runner import check_claude_version  # noqa: E402  (v1.5, N-19)
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 MAX_MESSAGE_CHARS = 2000
 MAX_BODY_BYTES = 8 * 1024
 SOCKET_TIMEOUT_S = 30         # P-3: per socket read
@@ -789,6 +790,12 @@ def make_handler(relay):
                 body = self.read_json()
                 if body is not None:
                     self.send_json(*relay.hub.put_health(body))
+                return
+            if path == "/api/v1/device-alive":   # v1.5.1: presence heartbeat
+                if not self.authorized(("device",)):
+                    return
+                if self.read_json() is not None:
+                    self.send_json(*relay.hub.device_alive())
                 return
             if path.endswith("/decision"):
                 if not self.authorized(("device",)):

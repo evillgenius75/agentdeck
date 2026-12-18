@@ -24,6 +24,11 @@ static constexpr uint32_t kMaxBackoffMs = 30000;
 static constexpr size_t kMaxLine = 4096;
 static constexpr uint32_t kHealthEveryMs = 5 * 60 * 1000;  // soak test reads it from the hub (v1.1)
 static constexpr uint32_t kFirstHealthMs = 20 * 1000;
+// v1.5.1: presence. Funnel keeps the stream's socket open after the device is
+// switched off, so the hub only trusts a recent beat (it holds approvals for
+// 90 s after the last one, then sends them straight to the terminal).
+static constexpr uint32_t kAliveEveryMs = 10 * 1000;
+static constexpr uint32_t kAliveLogEveryMs = 60 * 1000;
 
 static std::atomic<Status> s_status{Status::Off};
 static std::atomic<uint32_t> s_failures{0};
@@ -312,6 +317,15 @@ static void sendHealth(const Target& t) {
   if (code != 200) logger::printf("[hub] health report: HTTP %d", code);
 }
 
+static void sendAlive(const Target& t) {
+  static uint32_t lastLog = 0;
+  int code = post(t, "/api/v1/device-alive", "{}");
+  if (code != 200 && (lastLog == 0 || millis() - lastLog >= kAliveLogEveryMs)) {
+    lastLog = millis();
+    logger::printf("[hub] heartbeat: HTTP %d", code);
+  }
+}
+
 static void handleLine(const char* line, size_t len) {
   if (!len) return;
   static core::HubMsg m;  // only this task touches it
@@ -384,6 +398,7 @@ static bool runStream(const Target& t, int& httpCode) {
   bool overlong = false;
   uint32_t lastByte = millis();
   uint32_t nextHealth = millis() + kFirstHealthMs;
+  uint32_t nextAlive = millis();  // the first beat right away
   while (true) {
     Target now;
     if (!target(now) || !same(now, t) || WiFi.status() != WL_CONNECTED) break;  // settings changed
@@ -391,6 +406,11 @@ static bool runStream(const Target& t, int& httpCode) {
     if (s_warm) {
       warmPost(t);
       lastByte = millis();
+    }
+    if ((int32_t)(millis() - nextAlive) >= 0) {
+      nextAlive = millis() + kAliveEveryMs;
+      sendAlive(t);
+      lastByte = millis();  // the stream waited while we posted
     }
     if ((int32_t)(millis() - nextHealth) >= 0) {
       nextHealth = millis() + kHealthEveryMs;

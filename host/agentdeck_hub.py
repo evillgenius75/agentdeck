@@ -37,6 +37,10 @@ DEFAULT_TIMEOUT_S = 60
 MIN_TIMEOUT_S, MAX_TIMEOUT_S = 5, 600
 MAX_WAIT_S = 25
 PING_EVERY_S = 15
+# v1.5.1: presence. The device beats every 10 s; Funnel keeps a dead stream's
+# socket open, so an open stream alone doesn't prove the device is there.
+PRESENT_S = 35                   # heard this recently (with a stream open): present
+RECONNECT_GRACE_S = 90           # heard this recently: hold approvals for its return
 REASON_MAX = 200
 ANY = object()   # v1.5 (N-12): "every owner / host" (the device token's view)
 
@@ -97,6 +101,8 @@ class Hub:
         self.seq = 0
         self.approvals = {}
         self.devices = 0
+        self.heard = None   # v1.5.1: when the device was last heard (stream or beat)
+        self.beats = False  # v1.5.1: a heartbeat has arrived (older firmware sends none)
         self.version = 0  # bumps on any approval change
         self.last_ts = {}  # session_id -> newest hook timestamp seen
         self.health = None  # (time, dict): the device's latest health report
@@ -219,7 +225,7 @@ class Hub:
         with self.cond:
             now = self.clock()
             self._tick(now)
-            if self.devices == 0:
+            if self._presence(now) == "away":   # v1.5.1: a short drop holds it instead
                 return 503, {"error": "no device connected"}
             if sum(1 for a in self.approvals.values() if a.decision == "pending") >= MAX_PENDING:
                 return 503, {"error": "too many pending approvals"}
@@ -301,6 +307,26 @@ class Hub:
         t, host, windows = self.usage
         return {"type": "usage", "age_s": int(now - t), "host": host, "windows": windows}
 
+    # ---- device presence (v1.5.1) ----
+    def device_alive(self):
+        with self.cond:
+            self.heard = self.clock()
+            self.beats = True
+        return 200, {"ok": True}
+
+    def _presence(self, now):
+        """-> "present", "recent" (dropped within RECONNECT_GRACE_S: hold
+        approvals for its return) or "away" (refuse, so the terminal asks at
+        once). Call with the lock held."""
+        if self.devices and not self.beats:
+            return "present"           # older firmware: an open stream is all we have
+        if self.heard is None:
+            return "away"
+        age = now - self.heard
+        if self.devices and age <= PRESENT_S:
+            return "present"
+        return "recent" if age <= RECONNECT_GRACE_S else "away"
+
     # ---- device health (v1.1: lets the soak test watch a travelling device) ----
     def put_health(self, body):
         if not isinstance(body, dict):
@@ -348,6 +374,7 @@ class Hub:
         (v1.5, N-6)."""
         with self.cond:
             self.devices += 1
+            self.heard = self.clock()
             self.cond.notify_all()
         try:
             with self.cond:
@@ -404,4 +431,6 @@ class Hub:
         finally:
             with self.cond:
                 self.devices -= 1
+                if not self.beats:
+                    self.heard = self.clock()   # older firmware: the drop starts the grace
                 self.cond.notify_all()

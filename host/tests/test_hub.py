@@ -210,6 +210,71 @@ def test_reconnect_resends_pending_approvals():
         d2.stop()
 
 
+# ---- presence (v1.5.1) -------------------------------------------------------------
+
+def test_short_drop_holds_approvals_for_the_device():
+    c = Clock()
+    h = hubmod.Hub(clock=c)
+    d1 = Device(h)
+    wait_devices(h, 1)
+    h.device_alive()
+    assert h.create_approval(appr("s1"))[0] == 201           # present
+    d1.stop()
+    wait_devices(h, 0)
+    c.t += 30
+    code, body = h.create_approval(appr("s2"))               # dropped 30 s ago: held
+    assert code == 201
+    c.t += 10
+    d2 = Device(h)
+    try:
+        assert d2.wait_for(lambda l: l.get("type") == "approval" and l["id"] == body["id"]
+                           and l["remaining_s"] == 50)
+    finally:
+        d2.stop()
+
+
+def test_device_away_past_the_grace_is_refused_at_once():
+    c = Clock()
+    h = hubmod.Hub(clock=c)
+    h.device_alive()
+    c.t += hubmod.RECONNECT_GRACE_S + 1
+    code, body = h.create_approval(appr())
+    assert code == 503 and "no device" in body["error"]
+
+
+def test_a_silent_stream_is_not_presence():
+    """Funnel keeps a switched-off device's socket open: without beats, the
+    stream stops counting once the grace ends."""
+    c = Clock()
+    h = hubmod.Hub(clock=c)
+    d = Device(h)
+    try:
+        wait_devices(h, 1)
+        h.device_alive()
+        c.t += hubmod.PRESENT_S + 1
+        assert h._presence(c()) == "recent"
+        assert h.create_approval(appr("s1"))[0] == 201       # still within the grace
+        c.t += hubmod.RECONNECT_GRACE_S
+        assert h.create_approval(appr("s2"))[0] == 503
+    finally:
+        d.stop()
+
+
+def test_older_firmware_without_beats_works_as_before():
+    c = Clock()
+    h = hubmod.Hub(clock=c)
+    d = Device(h)
+    wait_devices(h, 1)
+    c.t += 3600                                               # an open stream is enough
+    assert h.create_approval(appr("s1"))[0] == 201
+    d.stop()
+    wait_devices(h, 0)
+    c.t += 10
+    assert h.create_approval(appr("s2"))[0] == 201           # the drop starts the grace
+    c.t += hubmod.RECONNECT_GRACE_S
+    assert h.create_approval(appr("s3"))[0] == 503
+
+
 # ---- relay routes and token roles -------------------------------------------------
 
 @pytest.fixture
@@ -332,6 +397,13 @@ def test_add_and_revoke_hook_cli(tmp_path, monkeypatch, capsys):
     assert relay.main(["revoke-hook", "laptop"]) == 0
     assert relay.load_config()["hooks"] == {}
     assert oct(os.stat(tmp_path / "config.json").st_mode & 0o777) == "0o600"
+
+
+def test_device_alive_needs_the_device_token(server):
+    assert call(server, "POST", "/api/v1/device-alive", server.hook, {})[0] == 401
+    assert call(server, "POST", "/api/v1/device-alive", None, {})[0] == 401
+    assert call(server, "POST", "/api/v1/device-alive", server.device, {})[0] == 200
+    assert server.relay.hub.beats and server.relay.hub.heard is not None
 
 
 def test_device_health_report(server):
